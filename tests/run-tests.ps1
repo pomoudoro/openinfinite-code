@@ -166,6 +166,43 @@ $rc = Invoke-Claim
 $c = Read-Json (Join-Path $claimsDir 'nova.json')
 Check 'claim pega a familia de maior nota (297d no slot 3)' ($rc -eq 0 -and [int]$c.slot -eq 3) ("rc=$rc slot=" + $c.slot)
 
+# ---- 7b. window start (warp-pool 1.10) ---------------------------------------------------------
+Write-Host 'arranque da janela (boot)'
+$origRotateSlot = ${function:Rotate-Slot}
+function Rotate-Slot { throw 'Rotate-Slot nao devia rodar' }
+foreach ($n in 1..4) { $s = Get-Slot $n; $s.owner = $null; $s.burned = @(); Save-Slot $s }
+Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File | Remove-Item -Force
+Set-TestSlot 1 '2a09:bac5:f41:297d::422:7'
+Set-TestSlot 2 '2a09:bac5:f44:1c96::2d9:5'
+Set-TestSlot 3 '2a09:bac5:f40:243c::39c:2'
+Set-TestSlot 4 '2a09:bac1:1140:36a8::39c:9'
+Check 'slot bom e sem uso = fresco' (Test-SlotFresh 1)
+Check 'familia queimada nao e fresca' (-not (Test-SlotFresh 3))
+$Instance = 'jan1'; $OwnerPid = $PID; $Reason = 'boot'; $Swap = [switch]$true; $Slot = 1
+[void](Invoke-Claim)
+$rc = $null
+try { $rc = Invoke-Rotate } catch { $rc = 'rodou: ' + $_.Exception.Message }
+Check 'boot em slot fresco nao gira o IP' ($rc -eq 0 -and [string](Get-Slot 1).ip -eq '2a09:bac5:f41:297d::422:7') ("rc=$rc")
+# A window that starts on a burned family moves to a good free spare instead of rotating in place.
+$own3 = [ordered]@{ instance = 'jan3'; kind = 'lease'; at = (Get-Date).ToString('o'); renewedAt = (Get-Date).ToString('o') }
+$s3 = Get-Slot 3; $s3.owner = $own3; Save-Slot $s3
+Write-Json (Join-Path $claimsDir 'jan3.json') ([ordered]@{ instance = 'jan3'; slot = 3; port = (SlotPort 3); ip = '2a09:bac5:f40:243c::39c:2'; at = (Get-Date).ToString('o'); owner = $own3 })
+$Instance = 'jan3'; $Slot = 3
+$fam243 = (Read-Families)['2a09:bac5:*:243c::39c']
+$q0 = @($fam243.quick).Count
+$rc = $null
+try { $rc = Invoke-Rotate } catch { $rc = 'rodou: ' + $_.Exception.Message }
+$c3 = Read-Json (Join-Path $claimsDir 'jan3.json')
+Check 'boot em familia queimada troca para reserva boa (slot 2)' ($rc -eq 0 -and [int]$c3.slot -eq 2) ("rc=$rc slot=" + $c3.slot)
+Check 'troca de boot nao ensina a memoria de familias' (@((Read-Families)['2a09:bac5:*:243c::39c'].quick).Count -eq $q0)
+# Release: the exit the window used is not handed to the next window as fresh.
+$Instance = 'jan1'
+[void](Invoke-Release)
+Check 'release poe o IP usado no burned[]' (@(Get-BurnedIps (Get-Slot 1)) -contains '2a09:bac5:f41:297d::422:7')
+Check 'slot devolvido nao conta como fresco' (-not (Test-SlotFresh 1))
+$Reason = ''; $Swap = [switch]$false; $Slot = 0
+Set-Item -Path Function:\Rotate-Slot -Value $origRotateSlot
+
 # ---- 8. dashboard ------------------------------------------------------------------------------
 Write-Host 'painel'
 $p = Write-Dashboard

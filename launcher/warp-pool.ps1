@@ -25,7 +25,8 @@ param(
   # parent of this PowerShell, which is the caller when it runs the script directly.
   [int]$OwnerPid = 0,
   [switch]$Force,
-  # rotate: try the fast swap to a free verified slot first (v1.5; needs -Instance and Reason quota/watcher).
+  # rotate: try the fast swap to a free verified slot first (v1.5; needs -Instance and Reason quota/watcher;
+  # v1.10 also boot, where a fresh slot is kept without rotating).
   [switch]$Swap,
   # dashboard: write pool\dashboard.html without opening it.
   [switch]$NoOpen,
@@ -56,7 +57,7 @@ $PeerEndpoint = '162.159.192.1:2408'
 # answered on all of these; 162.159.193.1:2408 did not. A rebuilt slot moves to the next one, so
 # an endpoint that stopped answering the slot's handshakes is not retried in a loop.
 $PeerEndpoints = @('162.159.192.1:2408', '188.114.97.1:2408', '162.159.195.1:2408', '162.159.192.1:4500', '188.114.96.1:500')
-$ScriptVersion = '1.9.1'
+$ScriptVersion = '1.10'
 
 $SelfPath = $MyInvocation.MyCommand.Path
 $State = [IO.Path]::GetFullPath($State)
@@ -1101,6 +1102,34 @@ function Add-Burned($s, [string]$ip) {
   }
   $s.burned = $arr
 }
+# v1.10: an exit a window already used goes into the slot's burned[] when the window lets go of it
+# (release, reap). The next window then gets a fresh exit: claim puts that slot last, the boot
+# check below does not count it as fresh, and the daemon rotates it in the background.
+function Add-UsedExit($s) {
+  if ($s -and $s.ip) { Add-Burned $s ([string]$s.ip) }
+}
+# v1.10: a slot a window just claimed is "fresh" when its exit answers, is not in a burned family
+# and is not in its own burned[] (no window used it since its last rotation). Measured 02/12: every
+# window forced a rotation on its fresh slot at start; it took 5 to 60 s and once moved a slot from
+# a good family (3cd::61) into a burned one (243c::39c) after the rotation ran out of tries.
+function Test-SlotFresh([int]$n) {
+  $s = Get-Slot $n
+  if ($s.health -ne 'up' -or -not $s.ip) { return $false }
+  if (-not (Test-SlotProcess $s)) { return $false }
+  $m = Measure-Slot $s 8
+  if (-not $m.ok -or -not $m.trace -or -not $m.trace.ip) { return $false }
+  $ip = [string]$m.trace.ip
+  if ($ip -ne [string]$s.ip) {
+    $s.ip = $ip; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
+    $s.verifiedAt = (Get-Date).ToString('o')
+    Save-Slot $s
+    Refresh-ClaimIp $n
+  }
+  if ($ip -notlike '*:*') { return $false }
+  if (Test-FamilyBad $ip) { return $false }
+  if (@(Get-BurnedIps $s) -contains $ip) { return $false }
+  return $true
+}
 function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @()) {
   $s = Get-Slot $n
   $oldIp = [string]$s.ip
@@ -1340,6 +1369,7 @@ function Invoke-Claim {
         # A slot whose owner process is gone is free again (same rule as reap); a live or
         # unknown owner keeps it.
         if ((Test-OwnerAlive $s.owner) -ne $false) { continue }
+        Add-UsedExit $s
         Remove-Item -LiteralPath (Join-Path $claimsDir ($ownerInstance + '.json')) -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Instance-EgressPath $ownerInstance) -Force -ErrorAction SilentlyContinue
         Write-Event 'reap' @{ instance = $ownerInstance; slot = $n; reason = 'owner-gone-on-claim' }
@@ -1401,6 +1431,7 @@ function Invoke-Release {
       $s = Get-Slot $n
       if ($s.owner -and $s.owner.instance -eq $Instance) {
         $s.owner = $null
+        Add-UsedExit $s
         Save-Slot $s
         Write-Event 'release' @{ instance = $Instance; slot = $n }
       }
@@ -1419,7 +1450,7 @@ function Invoke-Release {
 # Returns the new slot number, or 0 when no spare fits (the caller rotates in place as before).
 function Invoke-SwapToSpare([int]$from) {
   if (-not $Swap -or -not $Instance -or $FastSwap -ne 1) { return 0 }
-  if (@('quota', 'watcher') -notcontains $Reason.ToLowerInvariant()) { return 0 }
+  if (@('quota', 'watcher', 'boot') -notcontains $Reason.ToLowerInvariant()) { return 0 }
   $claimPath = Join-Path $claimsDir ($Instance + '.json')
   $claim = Read-Json $claimPath
   if (-not $claim -or [int]$claim.slot -ne $from) { return 0 }
@@ -1452,7 +1483,8 @@ function Invoke-SwapToSpare([int]$from) {
       # The old exit: same bookkeeping as Rotate-Slot (family outcome, burned[], history line).
       $lived = -1
       if ($src.PSObject.Properties['ipSince'] -and $src.ipSince) { try { $lived = [int]((Get-Date) - [DateTime]::Parse([string]$src.ipSince)).TotalSeconds } catch { } }
-      if ($oldIp -and $lived -ge 0) {
+      # v1.10: a boot swap is not a limit, so it teaches the family memory nothing.
+      if ($oldIp -and $lived -ge 0 -and $Reason -ine 'boot') {
         if ($lived -lt $FamQuickSec) { Add-FamilyOutcome $oldIp 'quick' }
         elseif ($lived -ge $FamGoodSec) { Add-FamilyOutcome $oldIp 'good' }
       }
@@ -1493,8 +1525,19 @@ function Invoke-Rotate {
   if ($Slot -le 0) { Write-Host 'rotate requires -Slot'; return 1 }
   if (-not (Test-Path -LiteralPath (SlotJsonPath $Slot))) { Write-Host ('slot ' + $Slot + ' not found'); return 3 }
   $swapped = 0
+  $boot = ($Reason -ieq 'boot')
   $lk0 = Lock-Slot $Slot 10000
-  if ($lk0) { try { $swapped = Invoke-SwapToSpare $Slot } finally { $lk0.Dispose() } }
+  if ($lk0) {
+    try {
+      # v1.10: a window that just started (Reason boot) keeps a fresh slot as it is: no rotation.
+      if ($boot -and (Test-SlotFresh $Slot)) {
+        Write-Event 'boot-fresh' @{ slot = $Slot; ip = [string](Get-Slot $Slot).ip; instance = $Instance }
+        Write-Host ('slot ' + $Slot + ' is fresh; kept ' + [string](Get-Slot $Slot).ip)
+        return 0
+      }
+      $swapped = Invoke-SwapToSpare $Slot
+    } finally { $lk0.Dispose() }
+  }
   if ($swapped -gt 0) {
     $slots = @(Get-AllSlots)
     Write-PoolStatus $slots
@@ -1516,6 +1559,18 @@ function Invoke-Rotate {
     $forceId = $Force -or ($RotateMode -eq 'identity')
     $r = Rotate-Slot $Slot -ForceIdentity:$forceId -MaxIdentity 2 -WaitSec 20
     $after = [string](Get-Slot $Slot).ip
+    # v1.10: at boot a rotation that ends on a burned family (or none at all) still has a way out:
+    # a free spare that came up good meanwhile. The window has not started OpenCode yet, so even a
+    # terminal window can change port. Measured 02/12: window 3 started on 243c::39c this way.
+    if ($boot -and (-not $r.ok -or (Test-FamilyBad $after))) {
+      $sw = Invoke-SwapToSpare $Slot
+      if ($sw -gt 0) {
+        $slots = @(Get-AllSlots)
+        Write-PoolStatus $slots
+        Show-Table $slots
+        return 0
+      }
+    }
     Write-Host ('slot ' + $Slot + ' ip before=' + $before + ' after=' + $after)
     $slots = @(Get-AllSlots)
     Update-Uniqueness $slots
@@ -1876,7 +1931,7 @@ function Invoke-Reap {
       if ($lock) {
         try {
           $s = Get-Slot $n
-          if ($s.owner -and $s.owner.instance -eq $c.instance) { $s.owner = $null; Save-Slot $s }
+          if ($s.owner -and $s.owner.instance -eq $c.instance) { $s.owner = $null; Add-UsedExit $s; Save-Slot $s }
         } finally { $lock.Dispose() }
       }
       Remove-Item -LiteralPath $cf.FullName -Force -ErrorAction SilentlyContinue

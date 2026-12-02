@@ -4,6 +4,10 @@ O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para 
 
 ## Em desenvolvimento
 
+- **`INICIAR-POOL.bat 4` abre 4 janelas de uma vez**, uma a cada 25 s, cada uma no seu túnel (1 a 8). Medido em 02/12: o pool tinha 4 túneis de pé, mas só 1 trabalhava; os outros 3 ficavam de reserva.
+- **Janela nova não troca de IP à toa** (`warp-pool.ps1` 1.10): o slot que a janela pega fica como está quando está fresco (família boa, IP que ninguém usou). Medido em 02/12: cada janela perdia 5 a 60 s nessa troca, e uma delas saiu de uma família boa (`3cd::61`) para uma queimada (`243c::39c`). Slot ruim no arranque vai primeiro para uma reserva boa, também em janela de terminal.
+- **IP usado não é entregue como novo:** quando uma janela fecha, o IP que ela usou vai para o `burned[]` do slot, e o vigia o troca antes da próxima janela.
+- **Correção: túnel que morre na troca não deixa a janela parada.** Ela devolve o slot e pega outro (ou pede mais um); na segunda falha sai pelo WARP. Antes parava em "Não há ficheiros .conf ... Continuar em direto?" (visto em 02/12 às 13:44). Um `claim` que falha por outro motivo é tentado mais uma vez e o código de saída fica no log.
 - **Correção: `INICIAR-POOL.bat` não achava o `desktop-resume.ps1`.** O `shift` da leitura dos argumentos (`--pool`, `--warp`...) também desloca o `%0`, então o `%~dp0` passava a apontar para a pasta atual e a retomada pelo Desktop caía no caminho de terminal. O launcher agora guarda a própria pasta (`OCI_DIR`) antes de ler os argumentos.
 - **Memória de faixa queimada: 72 h** (era 24). Medido em 27/11: a faixa `2a09:bac1:*:36a8::39c`, queimada em 26/11 às 08:50, foi esquecida às 08:50 do dia seguinte, e a troca instantânea das 09:50 voltou direto para ela.
 - **O vigia do pool se atualiza sozinho:** quando o `INICIAR.bat` copia um `warp-pool.ps1` novo, o vigia em execução percebe, sai e sobe a versão nova (antes ficava com o código antigo até reiniciar o PC). `warp-pool.ps1` 1.9.

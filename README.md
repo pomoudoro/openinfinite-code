@@ -135,6 +135,7 @@ Instale o que faltar e rode o `INSTALAR.bat` de novo até aparecer "Pronto". Ele
 - Na primeira vez ele prepara os túneis, o que pode levar ~2 minutos (mostra o progresso). Das próximas vezes é rápido.
 - Abre o OpenCode Desktop já num túnel próprio.
 - **Quer outra conversa ao mesmo tempo?** Abra o `INICIAR-POOL.bat` de novo. A segunda janela em diante abre o OpenCode no terminal (o Desktop só abre uma vez por PC), cada uma com o seu IP.
+- **Usar os 4 túneis de uma vez:** `INICIAR-POOL.bat 4` (ou `INICIAR-POOL.bat 4 "C:\pasta\do\projeto"`) abre 4 janelas, uma a cada 25 s, cada uma no seu túnel. Vale de 1 a 8; acima de 4 o pool cria túneis novos até `WPOOL_MAX`.
 
 **Sem o pool:** dois cliques em **`INICIAR.bat`** e siga **2 → 1 → 1**:
 
@@ -158,6 +159,7 @@ Depois é só conversar. **Quando o limite chegar, você não precisa fazer nada
 | Abrir | `INICIAR-POOL.bat` (pool) ou `INICIAR.bat` → **2 - 1 - 1** (WARP) |
 | Abrir num projeto específico | arraste a pasta do projeto em cima do `INICIAR-POOL.bat` ou do `INICIAR.bat` |
 | Outra conversa em paralelo | abra o `INICIAR-POOL.bat` de novo |
+| Várias conversas de uma vez | `INICIAR-POOL.bat 4` (1 a 8 janelas, cada uma com o seu IP) |
 | Ver os túneis e os IPs | `POOL.bat` → **1** |
 | Acompanhar o pool numa página | `POOL.bat` → **9**: gráfico de quanto cada IP durou, túneis, faixas boas e queimadas, últimas trocas. Recarrega sozinha |
 | Ver faixas de IP boas e queimadas | `POOL.bat` → **8** |

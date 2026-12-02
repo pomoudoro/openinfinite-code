@@ -3625,12 +3625,28 @@ if not defined OC_POOL_STATE set "OC_POOL_STATE=%STATE_DIR%"
 if not exist "%OC_POOL_STATE%\warp-pool.ps1" goto :vpn_run_nopool
 if /i "%~1"=="status" goto :vpn_run_pool_status
 if /i not "%~1"=="switch" goto :vpn_run_nopool
+REM warp-pool 1.10: no claim yet = this window is starting. Its rotate then says -Reason boot: a fresh
+REM slot is kept as it is (no forced rotation), and a bad one may move to a good spare (any mode).
+set "OC_POOL_RETRY=0"
+:vpn_run_pool_claim
+set "OC_POOL_BOOT="
+if not exist "%OC_POOL_STATE%\pool\claims\%OC_SID%.json" set "OC_POOL_BOOT=1"
 "%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' claim -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_claimed
+REM v2.64.1: any other failure (1-6) is tried once more before the old path. Measured 02/12 13:46: a
+REM window that started while the pool watcher reloaded never claimed and stopped on "no .conf files".
+if errorlevel 7 goto :vpn_run_pool_full
+call :log "warp pool: claim exited %errorlevel%; trying once more" vpn
+ping -n 4 127.0.0.1 >nul
+"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' claim -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+if not errorlevel 1 goto :vpn_run_pool_claimed
+if errorlevel 7 goto :vpn_run_pool_full
+call :log "warp pool: claim exited %errorlevel% again; using the normal egress" vpn
+goto :vpn_run_nopool
+:vpn_run_pool_full
 REM v2.63: exit 7 = every slot is taken by other windows. The window asks the pool for one more slot
 REM (up to WPOOL_MAX), then waits about a minute for one to free up. v2.62 fell to the old WireGuard
 REM path here, which has no .conf files and ended in "continue direct?" on the home IP.
-if not errorlevel 7 goto :vpn_run_nopool
 call echo %T_391%
 call :log "warp pool: every slot is taken; growing the pool (max %WPOOL_MAX%)" vpn
 "%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' grow -Max %WPOOL_MAX% -State '%OC_POOL_STATE%'" >nul 2>&1
@@ -3664,8 +3680,12 @@ REM warp-pool 1.5: a Desktop window passes -Swap: on a limit its claim moves at 
 REM already up in a working family (new port); :vpn_r_ok then restarts the shared service with that proxy.
 REM A CLI window keeps rotating in place: its --standalone server was born with the old port.
 set "OC_WPSWAP="
+set "OC_WPWHY=%WHY%"
 if /i "%APP_MODE%"=="DESKTOP" set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' rotate -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%' -Reason '%WHY%'%OC_WPSWAP%" >nul 2>&1
+if defined OC_POOL_BOOT set "OC_WPWHY=boot"
+if defined OC_POOL_BOOT set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
+set "OC_POOL_BOOT="
+"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' rotate -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%' -Reason '%OC_WPWHY%'%OC_WPSWAP%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_reread
 REM v2.62.1: no new IP this time (exit 2) still leaves this window's slot serving; only a slot
 REM that fails verify is given back and the old path runs. v2.62.0 dropped to the old path on any
@@ -3674,8 +3694,16 @@ call :log "warp pool: slot %OC_POOL_SLOT% rotate gave no new IP; verifying the c
 "%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' verify -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%'" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_reread
 "%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' release -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
-call :log "warp pool: slot %OC_POOL_SLOT% failed verify; released, using the normal egress" vpn
-goto :vpn_run_nopool
+REM v2.64.1: a slot that died in the rotation is given back and the window claims another one (or
+REM grows the pool). A second failure leaves by WARP like a full pool (NOSLOT). Measured 02/12: the old
+REM path here has no .conf files, so the window stopped with "no .conf files in ...\wireguard".
+set /a OC_POOL_RETRY+=1
+if %OC_POOL_RETRY% GTR 1 (
+  call :log "warp pool: slot %OC_POOL_SLOT% failed verify again; released, leaving by WARP" vpn
+  goto :vpn_run_pool_noslot
+)
+call :log "warp pool: slot %OC_POOL_SLOT% failed verify; released, claiming another slot" vpn
+goto :vpn_run_pool_claim
 :vpn_run_pool_reread
 call :vpn_pool_read
 if errorlevel 1 goto :vpn_run_nopool
