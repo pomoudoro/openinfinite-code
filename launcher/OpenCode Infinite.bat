@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "OC_QUITTING="
 title opencode-infinity
 REM ============================================================
-REM  OpenCode launcher  (v2.63.1)
+REM  OpenCode launcher  (v2.65.0)
 REM  Multi-egress (WARP / TOR / free HTTP) + dependency bootstrap
 REM  + auto-resume.
 REM  v2.22 - v2.29: every fixed bug carries an inline "REM v2.2x:"
@@ -294,8 +294,11 @@ REM v2.62.1: 1 = the pool may run inside a connected WARP client (measured: each
 set "WPOOL_ALLOW_WARP_TUNNEL=1"
 REM v2.63: a window that finds every slot taken grows the pool up to this many slots.
 set "WPOOL_MAX=8"
-REM v2.63: 64 = exits that share the first 64 bits of the IPv6 count as one (dedupe, burned). 0 = full address.
-set "WPOOL_DEDUPE_PREFIX=0"
+REM v2.65: 64 = exits that share the first 64 bits of the IPv6 count as one (dedupe, burned). 0 = full
+REM address. Default 64: measured 15/12 over 1682 rotations, an exit never seen before died within 60 s in
+REM 0.7% of the cases and one already used in 14%. A reconnect keeps the /64 and only changes the suffix,
+REM so with the full address as the key the pool accepted an old exit as new 9 times in 102 rotations.
+set "WPOOL_DEDUPE_PREFIX=64"
 REM v2.36: 1 = a fresh start continues the newest chat of the folder while it is still empty.
 set "REUSE_EMPTY=1"
 REM v2.36: 1 = after opencode closes, the last messages of the chat are printed so they stay in the scroll-back.
@@ -540,6 +543,9 @@ set "T_82=%%C_WARN%%  [*] no working free proxy found.%%C_RST%%"
 set "T_83=%%C_WARN%%  [*] the egress proxy stopped answering while OpenCode was open:%%C_RST%%"
 set "T_84=      %%STATE_DIR%%\proxy_warn.txt"
 set "T_85=%%C_WARN%%  [watch] a fatal error cut the chat - rotating and resuming it.%%C_RST%%"
+REM v2.65: cause/matched/source/streak/exit, printed on the console for every rotation that follows a
+REM limit. The same fields go to launcher.log and to pool\rotation-history.jsonl.
+set "T_ROTC=%%C_WARN%%  [limit] cause=%%ROT_CAUSE%% matched=%%ROT_MATCH%% source=%%ROT_SRC%% streak=%%QUOTA_STREAK%% exit=%%IP%%%%C_RST%%"
 set "T_86=OpenCode closed."
 set "T_87=  %%KEY_ROTATE%% = new IP and resume the chat   %%KEY_MENU%% = menu   %%KEY_QUIT%% = quit (Ctrl+C also quits)"
 set "T_88=Press any key to continue . . ."
@@ -895,8 +901,13 @@ REM v2.44: patterns.conf, same format as the .sh: one rotate= / ask= / noop= lin
 REM alternatives joined by | (case-insensitive). Missing key or file = default; empty value = matches nothing;
 REM bad regex = that list's default. Only level=ERROR lines count: noop first, then rotate, then ask.
 REM openinfinite-code: the free-message quota rotates the IP (rotate=), as in the tested patterns.conf; provider credit/rate limits ask first (ask=).
-set "OC_PLOAD=$rot='ip (is )?blocked|blocked ip|403.*region|region.*403|free usage limit reached|used.{0,20}today.{0,10}free messages?|today.{0,10}free messages?|you.{0,5}ve used today.{0,10}free messages?|they reset at|free message limit reached|daily free limit|free tier limit|quota exceeded|daily (free )?limit'; $ask='rate limit|rate_limit_exceeded|too many requests|status(Code)?[=: ]*429|HTTP 429|insufficient credits|payment required|out of usage'; $nop='compaction|context length exceeded|context_length_exceeded|maximum context|model not found|invalid model|ProviderModelNotFound|content filter|content policy|content_policy'; $tls='ssl handshake failed|ssl error code|net_error -[0-9]+|cert_authority_invalid|err_cert|tlsv1 alert|unable to get local issuer|certificate verify failed|self signed certificate|unexpected eof while reading'; foreach($ln in @(Get-Content -LiteralPath $env:OC_PATF -ErrorAction SilentlyContinue)){ if(([string]$ln).Trim() -match '^(rotate|ask|noop|tls)=(.*)$'){ $k=$matches[1]; $v=$matches[2].Trim(); $ok=$true; if($v){ try{ [void][regex]::new($v) }catch{ $ok=$false } } else { $v=$null }; if($ok){ if($k -eq 'rotate'){ $rot=$v } elseif($k -eq 'ask'){ $ask=$v } elseif($k -eq 'tls'){ $tls=$v } else { $nop=$v } } } }"
-set "OC_CLS=param($l) if($tls -and $l -match $tls){ return 'rotate' }; if($l -notmatch 'level=ERROR'){ return '' }; if($env:OC_T0 -and $l -match 'timestamp=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)' -and [string]::CompareOrdinal($matches[1], $env:OC_T0) -lt 0){ return '' }; if($nop -and $l -match $nop){ return 'noop' }; if($rot -and $l -match $rot){ return 'rotate' }; if($ask -and $l -match $ask){ return 'ask' }; return ''"
+set "OC_PLOAD=$rot='ip (is )?blocked|blocked ip|403.*region|region.*403|free usage limit reached|used.{0,20}today.{0,10}free messages?|today.{0,10}free messages?|you.{0,5}ve used today.{0,10}free messages?|they reset at|free message limit reached|daily free limit|free tier limit|quota exceeded|daily (free )?limit'; $ask='rate limit|rate_limit_exceeded|too many requests|status(Code)?[=: ]*429|HTTP 429|insufficient credits|payment required|out of usage'; $nop='compaction|context length exceeded|context_length_exceeded|maximum context|model not found|invalid model|ProviderModelNotFound|content filter|content policy|content_policy'; $tls='ssl handshake failed|ssl error code|net_error -[0-9]+|cert_authority_invalid|err_cert|tlsv1 alert|unable to get local issuer|certificate verify failed|self signed certificate|unexpected eof while reading'; $whyq='free usage limit reached|free usage limit|free messages? (limit|left)|free tier|daily free|used.{0,20}today|quota exceeded|limit reached|out of usage|insufficient credits|payment required|rate limit|too many requests|status(Code)?[=: ]*429'; $whyc='ip (is )?blocked|blocked ip|403.*region|region.*403|country|geo.?block'; $whyn='ssl handshake|tlsv1|cert_authority_invalid|err_cert|net_error -[0-9]+|unexpected eof|certificate verify failed|self signed certificate'; $whya='unauthorized|http 401|status(Code)?[=: ]*401|invalid api key|api key|no credentials|auth(entication)? (failed|error)'; $whym='model not found|invalid model|ProviderModelNotFound|context length|context_length|compaction|content policy|content filter'; foreach($ln in @(Get-Content -LiteralPath $env:OC_PATF -ErrorAction SilentlyContinue)){ if(([string]$ln).Trim() -match '^(rotate|ask|noop|tls)=(.*)$'){ $k=$matches[1]; $v=$matches[2].Trim(); $ok=$true; if($v){ try{ [void][regex]::new($v) }catch{ $ok=$false } } else { $v=$null }; if($ok){ if($k -eq 'rotate'){ $rot=$v } elseif($k -eq 'ask'){ $ask=$v } elseif($k -eq 'tls'){ $tls=$v } else { $nop=$v } } } }"
+set "OC_CLS=param($l) if($tls -and $l -match $tls -and $l -notmatch 'level=(INFO|DEBUG)'){ return 'rotate' }; if($l -notmatch 'level=ERROR'){ return '' }; if($env:OC_T0 -and $l -match 'timestamp=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)' -and [string]::CompareOrdinal($matches[1], $env:OC_T0) -lt 0){ return '' }; if($nop -and $l -match $nop){ return 'noop' }; if($rot -and $l -match $rot){ return 'rotate' }; if($ask -and $l -match $ask){ return 'ask' }; return ''"
+REM v2.65: why the rotation happened, as cause|matched. cause = country (region/IP blocked), model, quota,
+REM auth or net; matched = the text that fired, so rotation-history tells an exhausted quota from a TLS
+REM error. Only lines OC_CLS already called rotate/ask reach it. Order matters: a "context length" line is
+REM model, not quota, and a 403 from a region block is country, not a provider rate limit.
+set "OC_WCLS=param($l) foreach($p in @(@('country',$whyc),@('model',$whym),@('quota',$whyq),@('auth',$whya),@('net',$whyn))){ $m=[regex]::Match([string]$l,$p[1],'IgnoreCase'); if($m.Success){ $v=($m.Value -replace '[^A-Za-z0-9 ._-]',' ').Trim(); if($v.Length -gt 40){ $v=$v.Substring(0,40) }; return ($p[0]+'|'+$v) } }; return 'other|unknown'"
 REM v2.22: the watcher paths used to be defined only inside :watch_start, so
 REM with WATCH=0 (and in NONE / WARP-without-WARP) :scan_log read an empty
 REM OC_LOGF and always answered NOHIT. They are defined here, once, for the
@@ -961,7 +972,8 @@ call :numcfg0 WPOOL_VERIFY_PROBE 0
 call :numcfg0 WPOOL_ALLOW_WARP_TUNNEL 1 1
 call :numcfg0 RESUME_HIDDEN 1 1
 call :numcfg WPOOL_MAX 8 16
-call :numcfg0 WPOOL_DEDUPE_PREFIX 0 64
+REM v2.65: 0 and 64 both count as valid; 64 is the default set above, so a saved 0 is the only way out.
+call :numcfg0 WPOOL_DEDUPE_PREFIX 64 64
 
 REM Create the state folder if it is missing, then check the single-instance lock.
 if not exist "%STATE_DIR%" mkdir "%STATE_DIR%" >nul 2>&1
@@ -983,7 +995,7 @@ REM path) would reach launcher.log in clear and the support report masks no free
 set "LOG_ARGS=redacted"
 set "LOG_OSV="
 for /f "tokens=*" %%v in ('ver') do if not defined LOG_OSV set "LOG_OSV=%%v"
-call :log "start v2.63.1 args=[%LOG_ARGS%] cwd=%CD% arch=%PROCESSOR_ARCHITECTURE% %LOG_OSV%" boot
+call :log "start v2.65.0 args=[%LOG_ARGS%] cwd=%CD% arch=%PROCESSOR_ARCHITECTURE% %LOG_OSV%" boot
 REM v2.30: one official copy. Setup copies this file to STATE_DIR\app and the opencode
 REM command runs that copy. A duplicate (a second download, "(1)") hands over to it, or
 REM replaces it when it is the newer one.
@@ -2349,6 +2361,17 @@ REM the watcher firing outranks the exit code: a killed TUI exits
 REM nonzero, but the marker tells us WHY and where to go.
 REM If the watcher left a hit marker, it killed the TUI because of a fatal error.
 if not exist "%STATE_DIR%\watch_hit.txt" goto :run_no_hit
+REM v2.65: the marker carries HIT|source|cause|matched (written by the watcher or by
+REM desktop-resume.ps1), so the console and rotation-history say WHAT fired, not just "fatal error".
+set "ROT_CAUSE="
+set "ROT_SRC="
+set "ROT_MATCH="
+for /f "usebackq tokens=1,2,3,4 delims=|" %%a in ("%STATE_DIR%\watch_hit.txt") do (
+  if /i "%%a"=="HIT" set "ROT_SRC=%%b"
+  if /i "%%a"=="HIT" set "ROT_CAUSE=%%c"
+  if /i "%%a"=="HIT" set "ROT_MATCH=%%d"
+)
+call :why_set "%ROT_CAUSE%" "%ROT_SRC%" "%ROT_MATCH%"
 del /f /q "%STATE_DIR%\watch_hit.txt" >nul 2>&1
 call :msg %T_85%
 set "WHY=watcher"
@@ -2362,6 +2385,7 @@ REM v2.60 (A3): auto never asks: a rate limit rotates the IP at once.
 REM Only a rate-limit line the watcher saw rotates here. A plain exit (code 0, you closed OpenCode) must not rotate.
 if defined OPT_AUTO if exist "%STATE_DIR%\watch_ask.txt" (
   del /f /q "%STATE_DIR%\watch_ask.txt" >nul 2>&1
+  call :why_set quota watcher "rate limit"
   set "WHY=ratelimit"
   goto :quota_rotate
 )
@@ -2379,6 +2403,7 @@ if /i "%EGRESS%"=="WARP" if not defined WARP goto :closed
 if not "%EC%"=="0" goto :exit_rotate
 REM A clean exit: check the log for a quota message before deciding.
 call :check_quota
+if defined QHIT call :why_set "%FCAUSE%" log "%FMATCH%"
 if defined QHIT set "WHY=quota"
 if defined QHIT goto :quota_rotate
 if defined QASK goto :rl_ask
@@ -2388,7 +2413,7 @@ REM v2.44: rate limit: one question at most every 10 minutes (stamp file), 60 s,
 :rl_ask
 if exist "%STATE_DIR%\watch_ask.txt" del /f /q "%STATE_DIR%\watch_ask.txt" >nul 2>&1
 REM v2.60 (A3): same for the check_quota path.
-if defined OPT_AUTO (set "WHY=ratelimit" & goto :quota_rotate)
+if defined OPT_AUTO (set "WHY=ratelimit" & call :why_set quota watcher "rate limit" & goto :quota_rotate)
 set "OC_ASKT=%STATE_DIR%\ratelimit_ask.txt"
 "%PSX%" -NoProfile -Command "try{ if((Test-Path -LiteralPath $env:OC_ASKT) -and (((Get-Date)-(Get-Item -LiteralPath $env:OC_ASKT).LastWriteTime).TotalMinutes -lt 10)){ exit 1 }; Set-Content -LiteralPath $env:OC_ASKT -Value (Get-Date -Format o); exit 0 }catch{ exit 0 }" >nul 2>&1
 if not errorlevel 1 goto :rl_ask_now
@@ -2400,6 +2425,7 @@ choice /t 60 /c YN /d N /m "Rate limit detected. Rotate the IP now?"
 if errorlevel 2 goto :rl_ask_no
 if not errorlevel 1 goto :rl_ask_no
 call :log "category=ask action=rotate reason=user said yes" rotate
+call :why_set quota user "rate limit"
 set "WHY=ratelimit"
 goto :quota_rotate
 :rl_ask_no
@@ -2412,7 +2438,9 @@ if defined PRESET_MODE goto :closed_preset
 REM v2.60 (A3): in auto a normal close ends the launcher, no R/M/Q question.
 if defined OPT_AUTO goto :quit
 call :msg %T_86%
-set /a QUOTA_STREAK=0
+REM v2.65: a clean close ends the streak (and deletes quota_streak.txt). A fresh start does not: it only
+REM resets the variable, and :streak_read brings the file back, expiring it after 30 min.
+call :streak_clear
 if /i "%ON_CLOSE%"=="quit" goto :quit
 if /i "%EGRESS%"=="NONE" goto :menu_loop
 if /i "%EGRESS%"=="WARP" if not defined WARP goto :menu_loop
@@ -2424,13 +2452,14 @@ call :pick %KEY_ROTATE%%KEY_MENU%%KEY_QUIT% "Pick: "
 if errorlevel 3 goto :quit
 if errorlevel 2 goto :menu_loop
 if errorlevel 1 (
+    call :why_set user launcher "close menu"
     set "WHY=stop"
     goto :quota_rotate
 )
 REM errorlevel 0 is Ctrl+C
 goto :quit
 :closed_preset
-set /a QUOTA_STREAK=0
+call :streak_clear
 if /i "%EGRESS%"=="NONE" goto :run_no_egress
 if /i "%EGRESS%"=="WARP" if not defined WARP goto :run_no_egress
 set "PCODE=%EC%"
@@ -2446,7 +2475,7 @@ REM v3.1 (D07): the only exit of a preset. One line, the code and the log path;
 REM T_377-T_382 take these texts over when D15 lands. The lock, the folder and the
 REM environment are released here, which is what :quit would have done.
 :preset_exit
-set /a QUOTA_STREAK=0
+call :streak_clear
 call :log "preset code=%PCODE% %PMSG%" boot
 REM v2.60 (D15): one line per preset failure, with the reason, the code and the
 REM log path. The raw warp-cli, where and PowerShell output stays in wcli.log,
@@ -2563,25 +2592,33 @@ goto :eof
 
 :exit_rotate
 set "WHY=exit"
+call :why_set exit launcher "opencode crashed"
 
-REM Common exit path for the egress retry. WHY is one of: exit, quota, stop, watcher.
+REM Common exit path for the egress retry. WHY is one of: exit, quota, stop, watcher, ratelimit, geo.
 REM Only the message for the current WHY value is shown.
 :quota_rotate
-call :log "rotating: reason=%WHY% egress=%EGRESS% opencode-exit=%EC%" rotate
+REM v2.65: the streak lives in quota_streak.txt because the limit action restarts the launcher as a new
+REM process; a shell variable alone always came back as 0 and the counter never really existed.
+call :streak_read
+REM v2.65: the log line names the cause, the pattern that fired, where it was seen and the exit that gave
+REM up. "reason=watcher" alone could not tell an exhausted quota from a TLS error or a country block.
+call :log "rotating: reason=%WHY% cause=%ROT_CAUSE% source=%ROT_SRC% matched=%ROT_MATCH% streak=%QUOTA_STREAK% egress=%EGRESS% ip=%IP% opencode-exit=%EC%" rotate
 call :chat_snapshot
 call :ar_mark
-REM v2.45: QUOTA_STREAK is set only by a fresh start and by a clean close. A resume (continue)
-REM or a watcher hit reached the next line with it empty, and then "if %QUOTA_STREAK% GTR ..."
-REM is a syntax error that closes the window ("3 was unexpected at this time.").
-if not defined QUOTA_STREAK set "QUOTA_STREAK=0"
+REM v2.45: QUOTA_STREAK is set by :streak_read above; LIMIT_ROT_MAX keeps its default when unset.
 if not defined LIMIT_ROT_MAX set "LIMIT_ROT_MAX=3"
 REM v2.44 anti-loop cap (5 rotations in 30 minutes) removed: keep trying until a usable IP appears; Exit stops it.
 :qr_guard_ok
-if "%WHY%"=="quota" set /a QUOTA_STREAK+=1
+REM v2.65: every limit-shaped cause counts, not only WHY=quota. The watcher used to arrive as
+REM WHY=watcher and skip both the counter and the cap, which is why a streak never tripped.
+call :streak_bump
 REM LIMIT_ROT_MAX=0 means never stop (the user chose it in Settings)
-if not "%LIMIT_ROT_MAX%"=="0" if "%WHY%"=="quota" if %QUOTA_STREAK% GTR %LIMIT_ROT_MAX% goto :limit_action
+if not "%LIMIT_ROT_MAX%"=="0" if %QUOTA_STREAK% GTR %LIMIT_ROT_MAX% goto :limit_action
 REM v3.4: --auto prints one line, "Changing IP...", whatever the reason. The reason is in launcher.log (rotating: reason=...).
 if defined OPT_AUTO call :asay "%T_CHGIP%"
+REM v2.65: the cause on the console, not only in launcher.log: what fired, how many times in a row, and
+REM which exit stopped serving. One line, greppable, same in auto and normal mode.
+if defined ROT_CAUSE call echo %T_ROTC%
 if not defined OPT_AUTO if "%WHY%"=="exit" call echo %T_319%
 if not defined OPT_AUTO if "%WHY%"=="quota" call echo %T_320%
 if not defined OPT_AUTO if "%WHY%"=="stop" call echo %T_321%
@@ -2633,7 +2670,8 @@ REM v2.36: the free limit came back LIMIT_ROT_MAX times in a row. rotate / ask: 
 REM provider: the resume switches to LIMIT_MODEL once; if the limit still comes back, stop.
 :limit_action
 call echo %T_300%
-set /a QUOTA_STREAK=0
+REM v2.65: the cap was reached, so this streak is over; the next limit starts a new count.
+call :streak_clear
 if /i not "%LIMIT_ACTION%"=="provider" goto :limit_stop
 if not defined LIMIT_MODEL goto :limit_stop
 if defined LIMIT_SWITCHED goto :limit_stop2
@@ -3010,6 +3048,7 @@ if errorlevel 100 goto :menu_loop
 if not errorlevel 1 goto :quit
 if errorlevel 3 goto :menu_loop
 if errorlevel 2 goto :egress_ask
+call :why_set user launcher "menu key"
 set "WHY=stop"
 goto :quota_rotate
 
@@ -3029,6 +3068,57 @@ if "%HUNT_WHY%"=="tries" if not defined OPT_AUTO call echo %T_325%
 if "%HUNT_WHY%"=="time" if not defined OPT_AUTO call echo %T_326%
 if "%HUNT_WHY%"=="burned" if not defined OPT_AUTO call echo %T_327%
 if "%HUNT_WHY%"=="user" if not defined OPT_AUTO call echo %T_328%
+exit /b 0
+
+REM v2.65: what caused the rotation, for the console line, launcher.log and the pool history.
+REM usage: call :why_set <cause> <source> [matched]. cause = quota|country|model|auth|net|exit|user|other,
+REM source = watcher|resume-api|log|egress|launcher|user. Empty values fall back, never stay empty.
+:why_set
+set "ROT_CAUSE=%~1"
+set "ROT_SRC=%~2"
+set "ROT_MATCH=%~3"
+if not defined ROT_CAUSE set "ROT_CAUSE=other"
+if not defined ROT_SRC set "ROT_SRC=launcher"
+if not defined ROT_MATCH set "ROT_MATCH=unknown"
+exit /b 0
+
+REM v2.65: consecutive limit hits, kept in quota_streak.txt so they survive the fresh start that the
+REM limit action does. STREAK = hits in the streak, AT = seconds since midnight of the last one.
+:streak_read
+set "QUOTA_STREAK=0"
+set "OC_QSF=%STATE_DIR%\quota_streak.txt"
+if not exist "%OC_QSF%" goto :eof
+set "QS_STREAK=0"
+set "QS_AT=0"
+for /f "usebackq tokens=1* delims==" %%a in ("%OC_QSF%") do set "QS_%%a=%%b"
+if not defined QS_STREAK set "QS_STREAK=0"
+if not defined QS_AT set "QS_AT=0"
+call :nowsecs
+set /a QS_AGE=NOWS-QS_AT
+if %QS_AGE% LSS 0 set /a QS_AGE+=86400
+REM A limit hit more than 30 minutes after the last one is a new streak: the quota had time to reset.
+if %QS_AGE% GTR 1800 set "QS_STREAK=0"
+set "QUOTA_STREAK=%QS_STREAK%"
+exit /b 0
+
+REM Counts this rotation. Only limit-shaped causes count: a crash (exit) or the user asking (user) is not
+REM the quota coming back, and counting it would blame the IP for something it did not do.
+:streak_bump
+if "%WHY%"=="exit" goto :eof
+if "%WHY%"=="stop" goto :eof
+if not defined ROT_CAUSE goto :eof
+if "%ROT_CAUSE%"=="exit" goto :eof
+if "%ROT_CAUSE%"=="user" goto :eof
+set /a QUOTA_STREAK+=1
+if not defined OC_QSF set "OC_QSF=%STATE_DIR%\quota_streak.txt"
+call :nowsecs
+>"%OC_QSF%" echo(STREAK=%QUOTA_STREAK%
+>>"%OC_QSF%" echo(AT=%NOWS%
+exit /b 0
+
+:streak_clear
+set "QUOTA_STREAK=0"
+if exist "%STATE_DIR%\quota_streak.txt" del /f /q "%STATE_DIR%\quota_streak.txt" >nul 2>&1
 exit /b 0
 
 REM Seconds since midnight in NOWS. The time string has a leading space before 10 o'clock.
@@ -3185,6 +3275,7 @@ goto :resume_envdone
 if errorlevel 1 (
     call :msg %T_131%
     if not defined OPT_AUTO call :resume_tail
+    call :why_set quota resume-api "resume message refused"
     set "WHY=quota"
     goto :quota_rotate
 )
@@ -3244,6 +3335,7 @@ if "%REC%"=="124" (
         call :warp_poll RESUME_CHECK_IP RESUME_CHECK_FLAG
         if defined RESUME_CHECK_IP if /i "%RESUME_CHECK_FLAG%"=="on" goto :resume_timeout_same_ip
     )
+    call :why_set exit launcher "resume timed out"
     set "WHY=exit"
     goto :quota_rotate
 )
@@ -3290,7 +3382,8 @@ call :log "resume success: model=%OC_MODEL% args=%RARGS%; opening Desktop mode=%
 REM v2.60.22: consume the pending session only after the recovery message succeeds.
 call :ar_clear
 call echo %T_133%
-set /a QUOTA_STREAK=0
+REM v2.65: QUOTA_STREAK is not cleared here: the message was accepted, not answered. The next limit
+REM that lands before any reply is still the same streak (:streak_read expires it after 30 min).
 REM v2.23: a good resume clears the circuit counter. Without this TOR_TRIES
 REM accumulated for the whole session and four clean renewals in a row sent
 REM the fifth to the menu.
@@ -3330,6 +3423,7 @@ set "GEOHIT="
 if exist "%STATE_DIR%\resume.err" findstr /i /c:"not available in your country" "%STATE_DIR%\resume.err" >nul 2>&1 && set "GEOHIT=1"
 if exist "%STATE_DIR%\resume.out" if not defined GEOHIT findstr /i /c:"not available in your country" "%STATE_DIR%\resume.out" >nul 2>&1 && set "GEOHIT=1"
 if defined GEOHIT call :log "resume refused: model not available from this IP country, ip=%IP% egress=%EGRESS%" resume
+if defined GEOHIT call :why_set country egress "not available in your country"
 if defined GEOHIT if not defined OPT_AUTO call :resume_tail
 if defined GEOHIT set "WHY=geo"
 if defined GEOHIT if defined GLOC set "HUNT_AVOID=%GLOC%"
@@ -3341,6 +3435,7 @@ if "%RESUME_FATAL_RETRIES%"=="0" (
     set "RESUME_FATAL_RETRIES=1"
     set "WHY=quota"
     call :ar_mark
+    call :why_set net resume "unknown resume failure"
     set "WHY=exit"
     call :log "unknown resume failure; trying one bounded egress recovery before stopping" recovery
     goto :quota_rotate
@@ -3392,12 +3487,13 @@ REM again on the same connection; the second time in a row it moves to the next 
 :auto_giveup
 set /a AUTO_GIVEUPS+=1
 call :log "auto: rotation ended without a usable IP (%AUTO_GIVEUPS%) egress=%EGRESS%" auto
-set /a QUOTA_STREAK=0
+call :streak_clear
 set /a TOR_TRIES=0
 set /a VPN_TRIES=0
 set "PROXY_ROT=0"
 ping -n 6 127.0.0.1 >nul
 if %AUTO_GIVEUPS% GEQ 2 (set "AUTO_GIVEUPS=0" & goto :auto_next)
+call :why_set user launcher "auto gave up"
 set "WHY=stop"
 goto :quota_rotate
 
@@ -3681,11 +3777,21 @@ REM already up in a working family (new port); :vpn_r_ok then restarts the share
 REM A CLI window keeps rotating in place: its --standalone server was born with the old port.
 set "OC_WPSWAP="
 set "OC_WPWHY=%WHY%"
+REM v2.65: the rotation carries its cause to warp-pool, which writes it to rotation-history.jsonl
+REM (cause/source/matched/streak). A boot swap is its own cause: nothing hit a limit.
+set "OC_WPCAUSE=%ROT_CAUSE%"
+set "OC_WPSRC=%ROT_SRC%"
+set "OC_WPMATCH=%ROT_MATCH%"
+if not defined OC_WPCAUSE set "OC_WPCAUSE=%WHY%"
+if not defined QUOTA_STREAK set "QUOTA_STREAK=0"
 if /i "%APP_MODE%"=="DESKTOP" set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
 if defined OC_POOL_BOOT set "OC_WPWHY=boot"
+if defined OC_POOL_BOOT set "OC_WPCAUSE=boot"
+if defined OC_POOL_BOOT set "OC_WPSRC=boot"
+if defined OC_POOL_BOOT set "OC_WPMATCH=window start"
 if defined OC_POOL_BOOT set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
 set "OC_POOL_BOOT="
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' rotate -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%' -Reason '%OC_WPWHY%'%OC_WPSWAP%" >nul 2>&1
+"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' rotate -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%' -Reason '%OC_WPWHY%' -Cause '%OC_WPCAUSE%' -Source '%OC_WPSRC%' -Matched '%OC_WPMATCH%' -Streak %QUOTA_STREAK%%OC_WPSWAP%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_reread
 REM v2.62.1: no new IP this time (exit 2) still leaves this window's slot serving; only a slot
 REM that fails verify is given back and the old path runs. v2.62.0 dropped to the old path on any
@@ -4095,6 +4201,7 @@ goto :resume_cli_run
 :resume_api_route
 call :msg %T_131%
 call :restore_env
+call :why_set quota resume-api "no proxy route"
 set "WHY=quota"
 goto :quota_rotate
 :resume_api_ok
@@ -4102,7 +4209,9 @@ if "%RAPI%"=="0" echo   mensagem enviada ao chat que bateu o limite; o Desktop a
 if "%RAPI%"=="3" echo   a mensagem ja estava no chat depois do limite; nao foi reenviada.
 set "RESUME_TIMEOUT_RETRIES=0"
 set "RESUME_FATAL_RETRIES=0"
-set /a QUOTA_STREAK=0
+REM v2.65: the streak is no longer cleared when the message is merely accepted. The send always succeeds;
+REM what told the loop apart was whether a reply started, and only the chat knows that. The streak now
+REM expires by age (30 min in :streak_read) and is cleared on a clean close.
 set /a TOR_TRIES=0
 set /a VPN_TRIES=0
 set "PROXY_ROT=0"
@@ -4467,7 +4576,7 @@ REM  3) loop every 2 s: read new log bytes, look for a fatal pattern,
 REM     re-read after 4 s, ignore it if INFO or DEBUG lines followed,
 REM     otherwise write the hit marker and kill the TUI process tree.
 REM v2.40: the watcher saves PID|StartTime so :watch_stop never kills a process that reused its PID.
-start "" /b "%PSX%" -NoProfile -Command "([string]$PID + '|' + (Get-Process -Id $PID).StartTime.Ticks) | Set-Content -LiteralPath $env:OC_WPIDF; iex $env:OC_PLOAD; $cls=[scriptblock]::Create($env:OC_CLS); $nl=0; $asked=$false; $cut={ param($s) $s=(([string]$s) -replace '\s+',' ').Trim(); if($s.Length -gt 300){$s=$s.Substring(0,300)}; $s }; $lg={ param($m) try{ Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [watch] ' + $m) }catch{} }; $tpid=0; $off=0; $tick=0; $pfail=0; if($env:OC_OFF){$off=[int64]$env:OC_OFF}; $dl=(Get-Date).AddSeconds(60); while($tpid -eq 0){ if((Get-Date) -gt $dl){ & $lg 'watcher stopped: no TUI PID within 60 s'; exit 0}; if(Test-Path -LiteralPath $env:OC_TPIDF){ $c=(Get-Content -LiteralPath $env:OC_TPIDF -ErrorAction SilentlyContinue | Select-Object -First 1); if($c){$tpid=[int]$c} }; if($tpid -eq 0){Start-Sleep -Seconds 1} }; & $lg ('watcher active: TUI pid ' + $tpid); while($true){ Start-Sleep -Seconds 2; $p=Get-Process -Id $tpid -ErrorAction SilentlyContinue; if(-not $p){ & $lg ('watcher stopped: TUI pid ' + $tpid + ' ended'); exit 0}; $tick++; if($tick -ge 30){ $tick=0; if($env:OC_WATCHP){ try{ $hp=($env:OC_WATCHP -replace '^[A-Za-z0-9]+://',''); $ix=$hp.LastIndexOf([char]58); $ph=$hp.Substring(0,$ix); $pp=[int]$hp.Substring($ix+1); $c=New-Object Net.Sockets.TcpClient; $ar=$c.BeginConnect($ph,$pp,$null,$null); if($ar.AsyncWaitHandle.WaitOne(2500)){ $c.EndConnect($ar); $c.Close(); $pfail=0 } else { $pfail++ } }catch{ try{$c.Close()}catch{}; $pfail++ }; if($pfail -ge 3){ try{ Set-Content -LiteralPath $env:OC_PWARNF -Value ('egress proxy stopped answering: ' + $env:OC_WATCHP) }catch{}; $pfail=0 } } }; $t=''; try{ $fs=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs.Length -lt $off){$off=0}; if($fs.Length -gt $off){ [void]$fs.Seek($off,'Begin'); $sr=New-Object IO.StreamReader($fs); $t=$sr.ReadToEnd(); $off=$fs.Length; $sr.Close() } else { $fs.Close() } }catch{ continue }; $hit=$false; foreach($l in ($t -split [char]10)){ $c=& $cls $l; if($c -eq 'rotate'){ $hit=$true } elseif($c -eq 'noop' -and $nl -lt 20){ $nl++; & $lg ('category=noop action=none line: ' + (& $cut $l)) } elseif($c -eq 'ask' -and -not $asked){ $asked=$true; try{ Set-Content -LiteralPath $env:OC_ASKF -Value 'ASK' }catch{}; & $lg ('category=ask action=ask-after-close line: ' + (& $cut $l)) } }; if(-not $hit){ continue }; Start-Sleep -Seconds 4; $t2=''; try{ $fs2=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs2.Length -gt $off){ [void]$fs2.Seek($off,'Begin'); $sr2=New-Object IO.StreamReader($fs2); $t2=$sr2.ReadToEnd(); $off=$fs2.Length; $sr2.Close() } else { $fs2.Close() } }catch{}; $lines=($t+$t2) -split [char]10; $idx=-1; for($i=0;$i -lt $lines.Count;$i++){ if((& $cls $lines[$i]) -eq 'rotate'){$idx=$i} }; $rec=$false; if($idx -ge 0){ for($j=$idx+1;$j -lt $lines.Count;$j++){ if($lines[$j] -match 'level=(INFO|DEBUG)'){$rec=$true} } }; if($rec){ continue }; $p2=Get-Process -Id $tpid -ErrorAction SilentlyContinue; if($p2){ try{ $fl=[string]$lines[[Math]::Max($idx,0)]; $fl=($fl -replace '\s+',' ').Trim(); if($fl.Length -gt 300){$fl=$fl.Substring(0,300)}; Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [watch] category=rotate action=rotate line: ' + $fl) }catch{}; try{Set-Content -LiteralPath $env:OC_HITF -Value 'HIT'}catch{}; Start-Process taskkill.exe -ArgumentList @('/T','/F','/PID',$tpid) -WindowStyle Hidden -Wait; exit 1 } }"     
+start "" /b "%PSX%" -NoProfile -Command "([string]$PID + '|' + (Get-Process -Id $PID).StartTime.Ticks) | Set-Content -LiteralPath $env:OC_WPIDF; iex $env:OC_PLOAD; $cls=[scriptblock]::Create($env:OC_CLS); $wcls=[scriptblock]::Create($env:OC_WCLS); $nl=0; $asked=$false; $cut={ param($s) $s=(([string]$s) -replace '\s+',' ').Trim(); if($s.Length -gt 300){$s=$s.Substring(0,300)}; $s }; $lg={ param($m) try{ Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [watch] ' + $m) }catch{} }; $tpid=0; $off=0; $tick=0; $pfail=0; if($env:OC_OFF){$off=[int64]$env:OC_OFF}; $dl=(Get-Date).AddSeconds(60); while($tpid -eq 0){ if((Get-Date) -gt $dl){ & $lg 'watcher stopped: no TUI PID within 60 s'; exit 0}; if(Test-Path -LiteralPath $env:OC_TPIDF){ $c=(Get-Content -LiteralPath $env:OC_TPIDF -ErrorAction SilentlyContinue | Select-Object -First 1); if($c){$tpid=[int]$c} }; if($tpid -eq 0){Start-Sleep -Seconds 1} }; & $lg ('watcher active: TUI pid ' + $tpid); while($true){ Start-Sleep -Seconds 2; $p=Get-Process -Id $tpid -ErrorAction SilentlyContinue; if(-not $p){ & $lg ('watcher stopped: TUI pid ' + $tpid + ' ended'); exit 0}; $tick++; if($tick -ge 30){ $tick=0; if($env:OC_WATCHP){ try{ $hp=($env:OC_WATCHP -replace '^[A-Za-z0-9]+://',''); $ix=$hp.LastIndexOf([char]58); $ph=$hp.Substring(0,$ix); $pp=[int]$hp.Substring($ix+1); $c=New-Object Net.Sockets.TcpClient; $ar=$c.BeginConnect($ph,$pp,$null,$null); if($ar.AsyncWaitHandle.WaitOne(2500)){ $c.EndConnect($ar); $c.Close(); $pfail=0 } else { $pfail++ } }catch{ try{$c.Close()}catch{}; $pfail++ }; if($pfail -ge 3){ try{ Set-Content -LiteralPath $env:OC_PWARNF -Value ('egress proxy stopped answering: ' + $env:OC_WATCHP) }catch{}; $pfail=0 } } }; $t=''; try{ $fs=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs.Length -lt $off){$off=0}; if($fs.Length -gt $off){ [void]$fs.Seek($off,'Begin'); $sr=New-Object IO.StreamReader($fs); $t=$sr.ReadToEnd(); $off=$fs.Length; $sr.Close() } else { $fs.Close() } }catch{ continue }; $hit=$false; foreach($l in ($t -split [char]10)){ $c=& $cls $l; if($c -eq 'rotate'){ $hit=$true } elseif($c -eq 'noop' -and $nl -lt 20){ $nl++; & $lg ('category=noop action=none line: ' + (& $cut $l)) } elseif($c -eq 'ask' -and -not $asked){ $asked=$true; try{ Set-Content -LiteralPath $env:OC_ASKF -Value 'ASK' }catch{}; & $lg ('category=ask action=ask-after-close line: ' + (& $cut $l)) } }; if(-not $hit){ continue }; Start-Sleep -Seconds 4; $t2=''; try{ $fs2=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs2.Length -gt $off){ [void]$fs2.Seek($off,'Begin'); $sr2=New-Object IO.StreamReader($fs2); $t2=$sr2.ReadToEnd(); $off=$fs2.Length; $sr2.Close() } else { $fs2.Close() } }catch{}; $lines=($t+$t2) -split [char]10; $idx=-1; for($i=0;$i -lt $lines.Count;$i++){ if((& $cls $lines[$i]) -eq 'rotate'){$idx=$i} }; $rec=$false; if($idx -ge 0){ for($j=$idx+1;$j -lt $lines.Count;$j++){ if($lines[$j] -match 'level=(INFO|DEBUG)'){$rec=$true} } }; if($rec){ continue }; $p2=Get-Process -Id $tpid -ErrorAction SilentlyContinue; if($p2){ try{ $w=& $wcls ([string]$lines[[Math]::Max($idx,0)]); $fl=[string]$lines[[Math]::Max($idx,0)]; $fl=($fl -replace '\s+',' ').Trim(); if($fl.Length -gt 300){$fl=$fl.Substring(0,300)}; Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [watch] category=rotate action=rotate cause=' + ($w -replace '^([^|]*)\|.*$','$1') + ' matched=' + ($w -replace '^[^|]*\|','') + ' line: ' + $fl) }catch{ $w = '' }; try{Set-Content -LiteralPath $env:OC_HITF -Value ([string]$('HIT|watcher|' + $w))}catch{}; Start-Process taskkill.exe -ArgumentList @('/T','/F','/PID',$tpid) -WindowStyle Hidden -Wait; exit 1 } }"     
 goto :eof
 
 REM Stop the watcher and remove the PID files once the TUI has closed.
@@ -4488,14 +4597,22 @@ REM The result is read back into FHIT, and the temp file is removed.
 :scan_log
 set "FHIT="
 set "FASK="
+set "FCAUSE="
+set "FMATCH="
 set "SCANF=%TEMP%\oc_scan_%RANDOM%%RANDOM%.txt"
 if exist "%SCANF%" del /f /q "%SCANF%" >nul 2>&1
 set "OC_SCANF=%SCANF%"
 set "OC_LAUNCHLOG=%STATE_DIR%\launcher.log"
 set "OC_OFF=%~1"
-"%PSX%" -NoProfile -Command "try{ $fs=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs.Length -lt [int64]$env:OC_OFF){ Set-Content -LiteralPath $env:OC_SCANF -Value 'NOHIT' } else { [void]$fs.Seek([int64]$env:OC_OFF,'Begin'); $sr=New-Object IO.StreamReader($fs); $t=$sr.ReadToEnd(); $sr.Close(); iex $env:OC_PLOAD; $cls=[scriptblock]::Create($env:OC_CLS); $r='NOHIT'; $nl=0; foreach($l in ($t -split [char]10)){ $c=& $cls $l; if($c -eq 'rotate'){ $r='HIT'; break }; if($c -eq 'ask'){ $r='ASK' }; if($c -eq 'noop' -and $nl -lt 5){ $nl++; $s=(([string]$l) -replace '\s+',' ').Trim(); if($s.Length -gt 300){$s=$s.Substring(0,300)}; try{ Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [scan] category=noop action=none line: ' + $s) }catch{} } }; Set-Content -LiteralPath $env:OC_SCANF -Value $r } }catch{ try{ Set-Content -LiteralPath $env:OC_SCANF -Value 'NOHIT' }catch{} }" >nul 2>&1
-if exist "%SCANF%" for /f "usebackq delims=" %%q in ("%SCANF%") do if /i "%%q"=="HIT" set "FHIT=1"
-if exist "%SCANF%" for /f "usebackq delims=" %%q in ("%SCANF%") do if /i "%%q"=="ASK" set "FASK=1"
+"%PSX%" -NoProfile -Command "try{ $fs=[IO.File]::Open($env:OC_LOGF,'Open','Read','ReadWrite'); if($fs.Length -lt [int64]$env:OC_OFF){ Set-Content -LiteralPath $env:OC_SCANF -Value 'NOHIT' } else { [void]$fs.Seek([int64]$env:OC_OFF,'Begin'); $sr=New-Object IO.StreamReader($fs); $t=$sr.ReadToEnd(); $sr.Close(); iex $env:OC_PLOAD; $cls=[scriptblock]::Create($env:OC_CLS); $wcls=[scriptblock]::Create($env:OC_WCLS); $r='NOHIT'; $nl=0; foreach($l in ($t -split [char]10)){ $c=& $cls $l; if($c -eq 'rotate'){ $r=[string]('HIT|log|' + (& $wcls $l)); break }; if($c -eq 'ask'){ $r='ASK|log|' + (& $wcls $l) }; if($c -eq 'noop' -and $nl -lt 5){ $nl++; $s=(([string]$l) -replace '\s+',' ').Trim(); if($s.Length -gt 300){$s=$s.Substring(0,300)}; try{ Add-Content -LiteralPath $env:OC_LAUNCHLOG -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [scan] category=noop action=none line: ' + $s) }catch{} } }; Set-Content -LiteralPath $env:OC_SCANF -Value $r } }catch{ try{ Set-Content -LiteralPath $env:OC_SCANF -Value 'NOHIT' }catch{} }" >nul 2>&1
+REM v2.65: the result is HIT|source|cause|matched, the same shape the watcher writes, so the caller
+REM knows what fired and where it was seen - not only that something did.
+if exist "%SCANF%" for /f "usebackq tokens=1,2,3,4 delims=|" %%q in ("%SCANF%") do (
+  if /i "%%q"=="HIT" set "FHIT=1"
+  if /i "%%q"=="HIT" set "FCAUSE=%%s"
+  if /i "%%q"=="HIT" set "FMATCH=%%t"
+  if /i "%%q"=="ASK" set "FASK=1"
+)
 if exist "%SCANF%" del /f /q "%SCANF%" >nul 2>&1
 goto :eof
 
@@ -6435,7 +6552,8 @@ call :numcfg0 WPOOL_VERIFY_PROBE 0
 call :numcfg0 WPOOL_ALLOW_WARP_TUNNEL 1 1
 call :numcfg0 RESUME_HIDDEN 1 1
 call :numcfg WPOOL_MAX 8 16
-call :numcfg0 WPOOL_DEDUPE_PREFIX 0 64
+REM v2.65: 0 and 64 both count as valid; 64 is the default set above, so a saved 0 is the only way out.
+call :numcfg0 WPOOL_DEDUPE_PREFIX 64 64
 goto :eof
 
 REM - --help: the commands. Plain text, no setup needed.
@@ -7953,7 +8071,7 @@ $Schema = @(
   S 'WPOOL_LEASE_MIN' 'Egress pool' 'Claim lease (min)' 'int' 15 'A claim is freed as soon as the window or dispatcher that owns it closes. This lease only applies to claims made before v2.62.1, which name no owner process.' 'now' 1 1440
   S 'WPOOL_ALLOW_WARP_TUNNEL' 'Egress pool' 'Pool inside WARP client' 'bool' 1 'On: the pool also starts while the WARP app is connected in tunnel mode. Proxy mode never conflicts with the pool. Off: the pool waits for the WARP app to leave tunnel mode.' 'next launch'
   S 'WPOOL_MAX' 'Egress pool' 'Most tunnels' 'int' 8 'When every tunnel is taken, a new window adds one more, up to this number. Each tunnel uses about 65 MB.' 'now' 1 16
-  S 'WPOOL_DEDUPE_PREFIX' 'Egress pool' 'Compare IPs by range' 'enum' '0' '0 = two tunnels only clash on the same IP. 64 = they also clash when the IPv6 shares the first 64 bits. Use 64 if warp-pool.ps1 -Action stats says the limit follows the range.' 'now' 0 0 @('0', '64')
+  S 'WPOOL_DEDUPE_PREFIX' 'Egress pool' 'Compare IPs by range' 'enum' '64' '64 (default) = two tunnels in the same IPv6 range (/64) count as the same exit, so a reconnect that only changes the suffix is not treated as a new IP. 0 = same as 64 (the old default; the range is what the limit follows). 128 = only the full address clashes. Measured: an exit never used died within 60 s in 0.7% of the rotations, one already used in 14%.' 'now' 0 0 @('0', '64', '128')
   S 'WPOOL_FAMILY_DEDUPE' 'Egress pool' 'One tunnel per IP family' 'bool' 1 'On: two free tunnels in the same IP family (for example 2a09:bac5:*:243c::39c) count as a repeat and one of them changes IP, so 4 tunnels are 4 different ranges. A tunnel in use is never changed for this.' 'now'
   S 'WPOOL_FAST_SWAP' 'Egress pool' 'Instant swap on limit' 'bool' 1 'On: when the free limit comes back, a Desktop window moves at once to a free tunnel that is already up in a working family, instead of waiting 10-60 s for its own tunnel to change IP. The old tunnel changes IP in the background.' 'now'
   S 'PROXY_LIST_URL' 'Proxy list' 'Proxy list source' 'listsrc' 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text' 'URL or local file, any format (plain, CSV, JSON, XML, HTML).' 'now'
@@ -9696,7 +9814,7 @@ function New-Report {
   $total = 6
   & $A 'OpenCode Infinite - support report'
   & $A ('Generated   ' + (Get-Date).ToString('o'))
-  & $A 'Launcher    v2.63.1'
+  & $A 'Launcher    v2.65.0'
   & $A ('File        ' + $Self)
   try { $fi = Get-Item -LiteralPath $Self; & $A ('Size/date   ' + $fi.Length + ' bytes, ' + $fi.LastWriteTime.ToString('s')); & $A ('SHA-256     ' + (Get-FileHash -LiteralPath $Self -Algorithm SHA256).Hash) } catch { }
   & $A 'Personal data (user name, PC name, e-mails, tokens, passwords, and by default public IPs) is removed from this file. Read it before sharing.'
@@ -9891,7 +10009,7 @@ function Menu-Main {
     @{ L = ($script:I.back + ' Back'); C = 10; H = 'Return to the home screen.' },
     @{ L = ($script:I.err + ' Exit'); C = 6; H = 'Close the launcher.' })
   $head = Header-Lines
-  $r = Show-Menu 'OpenCode' $items ('v2.63.1   ' + $Repo) $head 0
+  $r = Show-Menu 'OpenCode' $items ('v2.65.0   ' + $Repo) $head 0
   if ($r -eq -1) { exit 10 }
   exit $items[$r].C
 }
@@ -10098,7 +10216,7 @@ function Home-Loop {
       $head += ''
     }
     if ($script:Notice) { $head += (P (Style $script:Notice[0]) ($script:I.warn + ' ' + (T $script:Notice[1]))); $head += ''; $script:Notice = $null }
-    $r = Show-Menu 'Main menu' $items ('v2.63.1   ' + $Self) $head $pos $true
+    $r = Show-Menu 'Main menu' $items ('v2.65.0   ' + $Self) $head $pos $true
     if ($r -eq -1) { continue }
     $pos = $r
     Log ('home -> ' + $acts[$r])

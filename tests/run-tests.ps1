@@ -338,6 +338,106 @@ con.commit()
   Check 'outro texto nao conta' (-not [bool]$d.already_sent)
 } else { Write-Host '  (python ausente: checagem do resume-target.py pulada)' }
 
+# ---- 12. /64 as the exit key (warp-pool 1.11) ---------------------------------------------------
+Write-Host 'chave /64'
+Check 'prefixo /64 do IPv6' ((Get-Prefix64 '2a09:bac1:1100:36a8::39c:3') -eq '2a09:bac1:1100:36a8') (Get-Prefix64 '2a09:bac1:1100:36a8::39c:3')
+Check 'sufixo diferente, mesma /64' (Test-SamePrefix64 '2a09:bac1:1100:36a8::39c:3' '2a09:bac1:1100:36a8::61:1')
+Check 'outra /64 nao casa' (-not (Test-SamePrefix64 '2a09:bac5:f42:243c::39c:3' '2a09:bac1:1100:36a8::39c:3'))
+Check 'ipv4 nao tem /64' ((Get-Prefix64 '104.28.1.1') -eq '')
+Check 'lixo nao tem /64' ((Get-Prefix64 'nada') -eq '')
+$DedupePrefix = 64
+Check 'chave /64: mesma /64 = mesma chave' ((UniqKey '2a09:bac1:1100:36a8::39c:3') -eq (UniqKey '2a09:bac1:1100:36a8::61:1'))
+$DedupePrefix = 128
+Check 'chave completa: sufixo diferente = chave diferente' ((UniqKey '2a09:bac1:1100:36a8::39c:3') -ne (UniqKey '2a09:bac1:1100:36a8::61:1'))
+$DedupePrefix = 64
+# A config written by an older launcher says 0 (full address). It must land on /64, not on /128.
+$env:WPOOL_DEDUPE_PREFIX = '0'
+. $poolScript -State $st -Action status 6>$null | Out-Null
+Check 'config antiga (0) vale /64' ($DedupePrefix -eq 64) ([string]$DedupePrefix)
+$env:WPOOL_DEDUPE_PREFIX = '128'
+. $poolScript -State $st -Action status 6>$null | Out-Null
+Check 'config 128 mantem o endereco completo' ($DedupePrefix -eq 128) ([string]$DedupePrefix)
+$env:WPOOL_DEDUPE_PREFIX = ''
+. $poolScript -State $st -Action status 6>$null | Out-Null
+Check 'sem config o padrao e /64' ($DedupePrefix -eq 64) ([string]$DedupePrefix)
+# Two slots in the same /64 are the same exit: the second one is marked degraded.
+foreach ($n in 1..4) { $s = Get-Slot $n; $s.owner = $null; $s.burned = @(); Save-Slot $s }
+Set-TestSlot 1 '2a09:bac5:f42:243c::39c:3'
+Set-TestSlot 2 '2a09:bac5:f42:243c::39c:b'
+Set-TestSlot 3 '2a09:bac5:f41:297d::422:7'
+Set-TestSlot 4 '2a09:bac1:1140:36a8::2d9:3f'
+$usl = @(Get-AllSlots | Sort-Object slot)
+Update-Uniqueness $usl
+Check 'dois slots na mesma /64: um fica degradado' (@($usl | Where-Object { $_.health -eq 'degraded' }).Count -eq 1) (($usl | ForEach-Object { [string]$_.slot + '=' + $_.health }) -join ' ')
+
+# ---- 13. Rotate-Slot refuses the same /64 (warp-pool 1.11) --------------------------------------
+Write-Host 'rotacao recusa a mesma /64'
+$script:startSeq = @()
+$script:startIdx = 0
+function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
+  $ip = $PrevIp
+  if ($script:startIdx -lt $script:startSeq.Count) { $ip = [string]$script:startSeq[$script:startIdx] }
+  $script:startIdx++
+  $s = Get-Slot $n
+  if ($ip) { $s.ip = $ip; $s.health = 'up'; Save-Slot $s }
+  return @{ ok = $true; reason = ''; slot = $n; ip = $ip; port = [int]$s.port; trace = [pscustomobject]@{ ip = $ip; colo = 'GRU'; warp = 'on' } }
+}
+$Reason = 'quota'; $Cause = 'quota'; $Source = 'watcher'; $Matched = 'free usage limit'; $Streak = 3
+Set-TestSlot 1 '2a09:bac1:1100:36a8::39c:3'
+$script:startSeq = @('2a09:bac1:1100:36a8::61:1', '2a09:bac1:1100:36a8::2d9:9', '2a09:bac5:f45:9d1::1c:5')
+$script:startIdx = 0
+$rr = Rotate-Slot 1
+$last = Get-Content -LiteralPath (Join-Path $poolDir 'rotation-history.jsonl') -Tail 1 | ConvertFrom-Json
+Check 'mesma /64 recusada 2x e a 3a aceita' ([bool]$rr.ok -and [int]$rr.same64 -eq 2 -and [string]$rr.after -eq '2a09:bac5:f45:9d1::1c:5') ('ok=' + $rr.ok + ' same64=' + $rr.same64 + ' after=' + $rr.after)
+Check 'historico guarda causa, origem, padrao e contagem' ([string]$last.cause -eq 'quota' -and [string]$last.source -eq 'watcher' -and [string]$last.matched -eq 'free usage limit' -and [int]$last.streak -eq 3 -and [int]$last.same64 -eq 2) ($last | ConvertTo-Json -Compress)
+Check 'historico separa as /64 de antes e de depois' ([string]$last.beforePrefix -eq '2a09:bac1:1100:36a8' -and [string]$last.afterPrefix -eq '2a09:bac5:f45:9d1') ([string]$last.beforePrefix + ' -> ' + [string]$last.afterPrefix)
+# Only the same /64 on offer: it is not accepted as a new exit (and the slot keeps serving).
+Set-TestSlot 1 '2a09:bac1:1100:36a8::39c:3'
+$script:startSeq = @('2a09:bac1:1100:36a8::61:1', '2a09:bac1:1100:36a8::2d9:9', '2a09:bac1:1100:36a8::3:3', '2a09:bac1:1100:36a8::7:7', '2a09:bac1:1100:36a8::8:8', '2a09:bac1:1100:36a8::9:9')
+$script:startIdx = 0
+$rr2 = Rotate-Slot 1
+Check 'so a mesma /64: nao conta como IP novo' ((-not [bool]$rr2.ok) -and [int]$rr2.same64 -ge 4) ('ok=' + $rr2.ok + ' same64=' + $rr2.same64)
+
+# ---- 14. diagnose verdict ----------------------------------------------------------------------
+Write-Host 'diagnose'
+$histPath = Join-Path $poolDir 'rotation-history.jsonl'
+$histKeep = Join-Path $poolDir 'history-keep.jsonl'
+Copy-Item -LiteralPath $histPath -Destination $histKeep -Force
+function Write-History([int]$freshSeconds, [int]$reusedSeconds) {
+  $out = New-Object Collections.Generic.List[string]
+  $t = (Get-Date).AddHours(-6)
+  $ips = @()
+  for ($i = 1; $i -le 30; $i++) {
+    $t = $t.AddMinutes(3)
+    $ip = '2a09:bac1:' + (1000 + $i) + ':36a8::39c:1'
+    $ips += $ip
+    $out.Add((ConvertTo-Json -Compress -InputObject ([ordered]@{ at = $t.ToString('o'); slot = 1; ok = $true; before = $ip; afterPrefix = 'x'; livedSec = $freshSeconds; cause = 'quota'; source = 'watcher'; same64 = 0 })))
+  }
+  foreach ($ip in $ips) {
+    $t = $t.AddMinutes(3)
+    $out.Add((ConvertTo-Json -Compress -InputObject ([ordered]@{ at = $t.ToString('o'); slot = 1; ok = $true; before = $ip; afterPrefix = 'x'; livedSec = $reusedSeconds; cause = 'quota'; source = 'watcher'; same64 = 0 })))
+  }
+  [IO.File]::WriteAllLines($histPath, [string[]]$out, (New-Object Text.UTF8Encoding($false)))
+}
+Write-History 600 10
+$outIp = (Invoke-Diagnose 6>&1 | Out-String)
+Check 'veredito: o limite segue o IP' ($outIp -like '*follows the exit IP*') ($outIp.Trim())
+Check 'diagnose mostra as duas linhas de amostra' ($outIp -like '*never seen before*' -and $outIp -like '*already used*')
+Write-History 10 10
+$outTime = (Invoke-Diagnose 6>&1 | Out-String)
+Check 'veredito: o limite nao segue o IP (tempo/conta)' ($outTime -like '*not tied to the address*') ($outTime.Trim())
+Move-Item -LiteralPath $histKeep -Destination $histPath -Force
+
+# ---- 15. cause and streak wiring in the launcher -----------------------------------------------
+Write-Host 'causa e contagem no launcher'
+Check 'launcher tem a linha de causa no console (T_ROTC)' ($launcherText -match 'set "T_ROTC=')
+Check 'pt.json traduz T_ROTC' ($ptText.Contains('"' + (([IO.File]::ReadAllLines($bat) | Where-Object { $_ -like 'set "T_ROTC=*' } | Select-Object -First 1) -replace '^set "T_ROTC=', '' -replace '"$', '' -replace '%%', '%') + '": "'))
+Check 'a rotacao passa causa, origem, padrao e contagem ao pool' ($launcherText -match "-Cause '%OC_WPCAUSE%' -Source '%OC_WPSRC%' -Matched '%OC_WPMATCH%' -Streak %QUOTA_STREAK%")
+Check 'o vigia grava HIT|source|cause|matched' ($launcherText -match "HIT\|watcher\|")
+Check 'a retomada do Desktop grava a origem resume-api' ([IO.File]::ReadAllText((Join-Path $repo 'launcher\desktop-resume.ps1')) -match "HIT\|resume-api\|quota\|")
+Check 'WPOOL_DEDUPE_PREFIX tem 64 como padrao' ($launcherText -match '(?m)^set "WPOOL_DEDUPE_PREFIX=64"')
+Check 'o classificador nao roda por linha INFO/DEBUG' ($launcherText -match 'if\(\$tls -and \$l -match \$tls -and \$l -notmatch .level=\(INFO\|DEBUG\)')
+
 Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 Write-Host ('passaram: ' + $script:passes + '   falharam: ' + $script:fails)

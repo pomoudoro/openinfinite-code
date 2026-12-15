@@ -102,9 +102,11 @@ function Request-Rotate {
             if ($fi.LastWriteTimeUtc -ge $after) {
                 $tp = [int](Get-Content -LiteralPath $tpf -TotalCount 1)
                 if ($tp -gt 0 -and (Get-Process -Id $tp -ErrorAction SilentlyContinue)) {
-                    Set-Content -LiteralPath $hitf -Value 'HIT'
+                    # v2.65: the launcher reads HIT|source|cause|matched. Writing a bare 'HIT' made the
+                    # console blame the watcher for a kill this script did after the limit came back.
+                    Set-Content -LiteralPath $hitf -Value 'HIT|resume-api|quota|limit came back after the resume'
                     Log ("closing TUI pid $tp so the launcher rotates the IP again session=$Session")
-                    Emit 'resume_rotate_request' @{ session = $Session; tui_pid = $tp }
+                    Emit 'resume_rotate_request' @{ session = $Session; tui_pid = $tp; cause = 'quota'; source = 'resume-api' }
                     & taskkill.exe /T /F /PID $tp 2>$null | Out-Null
                     return
                 }

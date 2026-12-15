@@ -36,11 +36,14 @@ Há dois jeitos de trocar o IP. O instalador pergunta qual você quer, e dá par
 | IPs | Cada janela tem o **próprio IP** (4 túneis prontos, até 8) | Um IP só, para o OpenCode inteiro |
 | Quando o limite chega | Só a janela que bateu troca. A janela do Desktop pula **na hora** para um túnel reserva já testado | Troca o IP de tudo; leva de alguns segundos a ~1 min |
 | Faixas de IP "queimadas" | Aprende quais faixas do WARP voltam ao limite em segundos e foge delas | Pode cair de novo numa faixa ruim |
+| Troca que "não conta" | Recusa um IP que só muda o fim dentro da **mesma faixa `/64`** já usada: é a faixa que o limite segue | Pode receber um IP novo dentro da mesma faixa |
 | Precisa instalar algo a mais? | Não. Na primeira vez baixa sozinho o `wgcf` e o `wireproxy` (~2 min) | Não |
 | Como abrir | `INICIAR-POOL.bat` (direto) ou `INICIAR.bat` → **2 - 5 - 1** | `INICIAR.bat` → **2 - 1 - 1** |
 
 > [!TIP]
 > No menu do launcher o pool aparece com o nome **WIREGUARD** (opção 5). É o mesmo WARP da Cloudflare, mas com vários túneis WireGuard próprios em vez do app.
+
+**Medido em 15/12, em 1.682 trocas:** um IP nunca usado bateu o limite em menos de 60 s em 2 casos (0,7%); um IP já usado, em 197 (14%). O limite acompanha o **prefixo `/64`**, não o endereço — por isso o pool agora recusa a troca que fica na mesma faixa e escalona para outra identidade. Quer conferir na sua máquina? `POOL.bat diagnose` compara as saídas novas com as reaproveitadas e dá o veredito: `ip` (trocar resolve), `time` (o limite é da conta/relógio e trocar não resolve) ou `mixed`.
 
 O launcher também tem **Tor**, **proxies HTTP grátis** e **VPN Gate**. Use só se o WARP não funcionar na sua rede: são mais lentos ou menos estáveis, e o VPN Gate pede administrador.
 
@@ -105,7 +108,7 @@ O comando `opencode` (a versão de terminal) não precisa ser instalado à mão:
 - **Versão estável (recomendado):** em [Releases](https://github.com/pomoudoro/openinfinite-code/releases/latest), baixe o `openinfinite-code-vX.Y.Z.zip` e extraia (por exemplo em `Documentos\openinfinite-code`). Para conferir que o arquivo veio inteiro e sem alteração:
 
   ```powershell
-  Get-FileHash .\openinfinite-code-v2.64.0.zip -Algorithm SHA256
+  Get-FileHash .\openinfinite-code-v2.65.0.zip -Algorithm SHA256
   ```
 
   O resultado tem que ser igual à linha do ZIP no `SHA256SUMS` do mesmo release.

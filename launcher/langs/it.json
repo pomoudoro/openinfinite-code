@@ -456,6 +456,7 @@
   "%C_WARN%  [*] the egress proxy stopped answering while OpenCode was open:%C_RST%": "%C_WARN%  [*] il proxy di uscita ha smesso di rispondere mentre OpenCode era aperto:%C_RST%",
   "      %STATE_DIR%\\proxy_warn.txt": "      %STATE_DIR%\\proxy_warn.txt",
   "%C_WARN%  [watch] a fatal error cut the chat - rotating and resuming it.%C_RST%": "%C_WARN%  [watch] un errore fatale ha interrotto la chat - rotazione e ripresa.%C_RST%",
+  "%C_WARN%  [limit] cause=%ROT_CAUSE% matched=%ROT_MATCH% source=%ROT_SRC% streak=%QUOTA_STREAK% exit=%IP%%C_RST%": "%C_WARN%  [limite] causa=%ROT_CAUSE% riscontro=%ROT_MATCH% origine=%ROT_SRC% di fila=%QUOTA_STREAK% uscita=%IP%%C_RST%",
   "OpenCode closed.": "OpenCode chiuso.",
   "  %KEY_ROTATE% = new IP and resume the chat   %KEY_MENU% = menu   %KEY_QUIT% = quit (Ctrl+C also quits)": "  %KEY_ROTATE% = nuovo IP e riprendi la chat   %KEY_MENU% = menu   %KEY_QUIT% = esci (anche Ctrl+C)",
   "Press any key to continue . . .": "Premi un tasto per continuare . . .",

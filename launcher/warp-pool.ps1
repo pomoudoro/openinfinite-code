@@ -8,16 +8,24 @@
 # Never prints PrivateKey or PresharedKey.
 [CmdletBinding()]
 param(
-  [ValidateSet('up','status','claim','release','rotate','verify','down','daemon','reap','grow','boot','spawn','stats','dashboard','tidy')]
+  [ValidateSet('up','status','claim','release','rotate','verify','down','daemon','reap','grow','boot','spawn','stats','dashboard','tidy','diagnose')]
   [string]$Action = 'status',
   # spawn: the action the detached process runs (boot or daemon).
   [ValidateSet('boot','daemon')]
   [string]$Then = 'daemon',
   # grow: the pool never grows past this many slots.
   [int]$Max = 0,
-  # rotate: why the launcher rotates (its WHY: quota, watcher, exit, stop). quota/watcher = the
-  # free limit came back, which feeds the burned-family memory.
+  # rotate: why the launcher rotates (its WHY). quota/watcher = the free limit came back, which
+  # feeds the burned-family memory; net/auth/model/country/exit/boot/swap say nothing about a limit.
   [string]$Reason = '',
+  # rotate (v1.11): the classified cause of the rotation, from the launcher's patterns.conf. It is
+  # the same as Reason when the launcher already classifies; -Source is where it was seen and
+  # -Matched the pattern that fired, so rotation-history answers "why did this exit stop working".
+  [string]$Cause = '',
+  [string]$Source = '',
+  [string]$Matched = '',
+  # rotate: how many limit hits in a row this rotation answers (launcher QUOTA_STREAK).
+  [int]$Streak = 0,
   [int]$Count = 0,
   [int]$Slot = 0,
   [string]$Instance = '',
@@ -57,7 +65,7 @@ $PeerEndpoint = '162.159.192.1:2408'
 # answered on all of these; 162.159.193.1:2408 did not. A rebuilt slot moves to the next one, so
 # an endpoint that stopped answering the slot's handshakes is not retried in a loop.
 $PeerEndpoints = @('162.159.192.1:2408', '188.114.97.1:2408', '162.159.195.1:2408', '162.159.192.1:4500', '188.114.96.1:500')
-$ScriptVersion = '1.10'
+$ScriptVersion = '1.11'
 
 $SelfPath = $MyInvocation.MyCommand.Path
 $State = [IO.Path]::GetFullPath($State)
@@ -104,15 +112,22 @@ $allowCfg = [string]$env:WPOOL_ALLOW_WARP_TUNNEL
 if ($allowCfg -notmatch '^[01]$') { $allowCfg = [string](CfgVal 'WPOOL_ALLOW_WARP_TUNNEL' 1) }
 if (-not $AllowWarpTunnel -and $allowCfg -eq '1') { $AllowWarpTunnel = [switch]$true }
 if (-not $TraceUrl) { $TraceUrl = 'https://opencode.ai/cdn-cgi/trace' }
-# 64 = two slots whose exit IPv6 share the first 64 bits count as the same exit (dedupe, burned,
-# collision). 0 (default) = the full address. Turn on if 'stats' shows the limit follows the /64.
+# 64 (default since 1.11) = two slots whose exit IPv6 share the first 64 bits count as the same
+# exit (dedupe, burned, collision). 0 = the full address. Measured on 2026-12-15 over 1682
+# rotations: exits never seen before died within 60 s 2 times out of 270 (0.7%), exits already
+# used died within 60 s 197 times out of 1409 (14%). A reconnect that keeps the /64 and only
+# changes the interface id is therefore not a new exit - and with the full address as the key the
+# pool accepted it 9 times in 102 rotations on that day and never escalated to a new identity.
 function EnvOrCfgInt([string]$name, [int]$default) {
   $e = [string][Environment]::GetEnvironmentVariable($name)
   if ($e -match '^\d+$') { return [int]$e }
   return [int](CfgVal $name $default)
 }
-$DedupePrefix = EnvOrCfgInt 'WPOOL_DEDUPE_PREFIX' 0
-if ($DedupePrefix -ne 64) { $DedupePrefix = 0 }
+$DedupePrefix = EnvOrCfgInt 'WPOOL_DEDUPE_PREFIX' 64
+# v1.11: 0 used to mean "full address". The history says the quota follows the /64, so 0 and 64 both
+# mean /64 now; 128 keeps the full address for whoever wants to reproduce the old behaviour. A config
+# file written by an older launcher still says 0 and would otherwise keep the bug alive.
+if ($DedupePrefix -eq 128) { $DedupePrefix = 128 } else { $DedupePrefix = 64 }
 if (-not $PSBoundParameters.ContainsKey('Max')) { $Max = EnvOrCfgInt 'WPOOL_MAX' 8 }
 if ($Max -lt 1) { $Max = 8 }
 if ($Max -gt 16) { $Max = 16 }
@@ -389,6 +404,13 @@ function Get-Prefix64([string]$ip) {
     for ($i = 0; $i -lt 8; $i += 2) { $h += ('{0:x}' -f (([int]$b[$i] -shl 8) -bor [int]$b[$i + 1])) }
     return ($h -join ':')
   } catch { return '' }
+}
+# v1.11: the /64 is the smallest block a WARP device gets, and a reconnect keeps it while the
+# interface id changes. Two exits that share it are the same exit for rotation purposes.
+function Test-SamePrefix64([string]$a, [string]$b) {
+  $pa = Get-Prefix64 $a
+  $pb = Get-Prefix64 $b
+  return [bool]($pa -and $pb -and $pa -eq $pb)
 }
 # ---- burned exit families ------------------------------------------------------------------
 # Measured on 2026-11-26: exits in 2a09:bac5:... lasted 8-22 min of real use, while every exit in
@@ -1127,7 +1149,11 @@ function Test-SlotFresh([int]$n) {
   }
   if ($ip -notlike '*:*') { return $false }
   if (Test-FamilyBad $ip) { return $false }
-  if (@(Get-BurnedIps $s) -contains $ip) { return $false }
+  # v1.11: with WPOOL_DEDUPE_PREFIX=64 (default) an exit that only changes the interface id inside
+  # a /64 a window already used is not fresh either - the quota follows the /64, not the address.
+  $myKey = UniqKey $ip
+  $burnedKeys = @(Get-BurnedIps $s | ForEach-Object { UniqKey ([string]$_) })
+  if ($burnedKeys -contains $myKey) { return $false }
   return $true
 }
 function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @()) {
@@ -1145,18 +1171,44 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
   $manual = Use-Manual $n
   $success = $false
   $lastIp = $oldIp
-  # Plan: reconnect first (no registration), cycling WARP endpoints; an IP equal to the old one, still
-  # in burned[] or from a burned family escalates to a new identity. Start-Slot stops the old wireproxy.
+  $oldPrefix = Get-Prefix64 $oldIp
+  $same64 = 0
+  # v1.11: a reconnect that lands in the same /64 is not a new exit. Measured 2026-12-15: exits
+  # never seen before died within 60 s in 0.7% of the cases, exits already used in 14%. Before this
+  # check the pool accepted a new interface id inside the old /64 as a rotation (9 of 102 rotations
+  # that day) and never escalated to a new identity, so the chat came back to the same quota bucket.
+  # Start-Slot stops the old wireproxy on every attempt.
   if (-not $ForceIdentity) {
     for ($i = 1; $i -le 4; $i++) {
       $r = Start-Slot $n -PrevIp $oldIp -WaitSec $WaitSec -AvoidBurned -AvoidBadFamily -NextEndpoint:($i -ge 2) -AvoidFamilies $AvoidFamilies
-      if ($r.ok) { $lastIp = [string]$r.ip; $success = $true; break }
+      if (-not $r.ok) {
+        # 'same ip' is the Wait-SlotHealthy refusal for an exit the avoid list already had; with
+        # WPOOL_DEDUPE_PREFIX=64 that list is keyed by /64, so it is the same /64 again.
+        if ($r.reason -eq 'same ip' -and $oldPrefix) { $same64++ }
+        continue
+      }
+      if ($oldPrefix -and (Test-SamePrefix64 ([string]$r.ip) $oldIp)) {
+        $same64++
+        Write-Event 'same64-refused' @{ slot = $n; ip = [string]$r.ip; prefix = $oldPrefix; attempt = $i }
+        continue
+      }
+      $lastIp = [string]$r.ip
+      $success = $true
+      break
     }
   }
   if (-not $success -and -not $manual) {
     for ($i = 1; $i -le $MaxIdentity; $i++) {
       $r = Start-Slot $n -NewIdentity -PrevIp $oldIp -WaitSec 25 -AvoidBurned -AvoidBadFamily -NextEndpoint -AvoidFamilies $AvoidFamilies
-      if ($r.ok) { $lastIp = [string]$r.ip; $success = $true; break }
+      if (-not $r.ok) { continue }
+      if ($oldPrefix -and (Test-SamePrefix64 ([string]$r.ip) $oldIp)) {
+        $same64++
+        Write-Event 'same64-refused' @{ slot = $n; ip = [string]$r.ip; prefix = $oldPrefix; identity = $i }
+        continue
+      }
+      $lastIp = [string]$r.ip
+      $success = $true
+      break
     }
   }
   if (-not $success) {
@@ -1166,15 +1218,20 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
   }
   $s = Get-Slot $n
   $s.rotations = [int]$s.rotations + 1
-  # Plan item 6: one line per rotation with the /64 of both exits and how long the old exit
-  # lasted. 'stats' reads it to tell an IP-based limit from a range-based one.
+  # One line per rotation: the /64 of both exits, how long the old exit lasted, why the launcher
+  # rotated (v1.11: cause/source/matched/streak) and how many attempts came back in the same /64.
+  # 'stats' and 'diagnose' read it to tell an IP-based limit from a time-based one.
   $ownerName = ''
   if ($s.owner -and $s.owner.instance) { $ownerName = [string]$s.owner.instance }
+  $causeUsed = $Cause
+  if (-not $causeUsed) { $causeUsed = $Reason }
   try {
     $line = ConvertTo-Json -Compress -InputObject ([ordered]@{
       at = (Get-Date).ToString('o'); slot = $n; owner = $ownerName; ok = [bool]$success;
       before = $oldIp; beforePrefix = (Get-Prefix64 $oldIp); after = $lastIp; afterPrefix = (Get-Prefix64 $lastIp);
       livedSec = $lived; endpoint = [string]$s.endpoint; reason = $Reason;
+      cause = $causeUsed; source = $Source; matched = $Matched; streak = [int]$Streak;
+      same64 = [int]$same64; dedupePrefix = [int]$DedupePrefix;
       beforeFamily = (Get-Family $oldIp); afterFamily = (Get-Family $lastIp) })
     [IO.File]::AppendAllText((Join-Path $poolDir 'rotation-history.jsonl'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
   } catch { }
@@ -1182,14 +1239,14 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
   else { $s | Add-Member -NotePropertyName ipSince -NotePropertyValue ((Get-Date).ToString('o')) }
   if ($success) {
     $s.health = 'up'
-    Write-Event 'rotate' @{ slot = $n; before = $oldIp; after = $lastIp }
+    Write-Event 'rotate' @{ slot = $n; before = $oldIp; after = $lastIp; cause = $causeUsed; source = $Source; same64 = [int]$same64 }
   } else {
     if ($s.pid -gt 0) { $s.health = 'degraded' }
-    Write-Event 'rotate-failed' @{ slot = $n; before = $oldIp; after = $lastIp }
+    Write-Event 'rotate-failed' @{ slot = $n; before = $oldIp; after = $lastIp; cause = $causeUsed; source = $Source; same64 = [int]$same64 }
   }
   Save-Slot $s
   Refresh-ClaimIp $n
-  return @{ ok = $success; slot = $n; before = $oldIp; after = $lastIp }
+  return @{ ok = $success; slot = $n; before = $oldIp; after = $lastIp; same64 = [int]$same64 }
 }
 
 function Invoke-Up {
@@ -1457,6 +1514,7 @@ function Invoke-SwapToSpare([int]$from) {
   $src = Get-Slot $from
   $oldIp = [string]$src.ip
   $oldFam = Get-Family $oldIp
+  $oldPrefix = Get-Prefix64 $oldIp
   $all = Read-Families
   $cands = @()
   foreach ($n in @(Get-SlotNumbers)) {
@@ -1466,6 +1524,8 @@ function Invoke-SwapToSpare([int]$from) {
     if ($s.owner -and (Test-OwnerAlive $s.owner) -ne $false) { continue }
     $ip = [string]$s.ip
     if ((Get-Family $ip) -eq $oldFam) { continue }
+    # v1.11: a spare in the same /64 as the exit that just hit the limit is the same quota bucket.
+    if ($oldPrefix -and (Test-SamePrefix64 $ip $oldIp)) { continue }
     if (Test-FamilyBad $ip) { continue }
     if (@(Get-BurnedIps $s) -contains $ip) { continue }
     $cands += [pscustomobject]@{ n = $n; score = (Get-FamilyScore $ip $all) }
@@ -1480,6 +1540,7 @@ function Invoke-SwapToSpare([int]$from) {
       if (-not (Test-SlotProcess $s)) { continue }
       $m = Measure-Slot $s 6
       if (-not $m.ok -or (Get-Family ([string]$m.trace.ip)) -eq $oldFam -or (Test-FamilyBad ([string]$m.trace.ip))) { continue }
+      if ($oldPrefix -and (Test-SamePrefix64 ([string]$m.trace.ip) $oldIp)) { continue }
       # The old exit: same bookkeeping as Rotate-Slot (family outcome, burned[], history line).
       $lived = -1
       if ($src.PSObject.Properties['ipSince'] -and $src.ipSince) { try { $lived = [int]((Get-Date) - [DateTime]::Parse([string]$src.ipSince)).TotalSeconds } catch { } }
@@ -1510,6 +1571,8 @@ function Invoke-SwapToSpare([int]$from) {
           at = $now; slot = $from; owner = $Instance; ok = $true; swap = $n;
           before = $oldIp; beforePrefix = (Get-Prefix64 $oldIp); after = [string]$s.ip; afterPrefix = (Get-Prefix64 ([string]$s.ip));
           livedSec = $lived; endpoint = [string]$src.endpoint; reason = $Reason;
+          cause = $(if ($Cause) { $Cause } else { $Reason }); source = $Source; matched = $Matched; streak = [int]$Streak;
+          same64 = 0; dedupePrefix = [int]$DedupePrefix;
           beforeFamily = $oldFam; afterFamily = (Get-Family ([string]$s.ip)) })
         [IO.File]::AppendAllText((Join-Path $poolDir 'rotation-history.jsonl'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
       } catch { }
@@ -1577,7 +1640,9 @@ function Invoke-Rotate {
     $slots = @(Get-AllSlots)
     Write-PoolStatus $slots
     Show-Table $slots
-    if ($r.ok -and $after -ne $before -and $after -like '*:*') { return 0 }
+    # v1.11: a new address inside the old /64 is not a new exit; the caller is told so (exit 2)
+    # and verifies the current one instead of resuming the chat on the same quota bucket.
+    if ($r.ok -and $after -like '*:*' -and -not (Test-SamePrefix64 $after $before)) { return 0 }
     return 2
   } finally { $lock.Dispose() }
 }
@@ -2065,7 +2130,18 @@ function Invoke-Stats {
   $quickTotal = @($rows | Where-Object { [int]$_.livedSec -ge 0 -and [int]$_.livedSec -lt $quick }).Count
   $sharedQuick = @($byPrefix | Where-Object { $_.QuickRepeats -ge 2 }).Count
   Write-Host ('exits left within ' + $quick + ' s: ' + $quickTotal + '   /64 with 2+ quick repeats: ' + $sharedQuick)
-  if ($sharedQuick -ge 2 -and $DedupePrefix -ne 64 -and $FamilyDedupe -ne 1) { Write-Host 'hint: the limit seems to follow the /64; try WPOOL_DEDUPE_PREFIX=64' }
+  # v1.11: this hint used to require WPOOL_FAMILY_DEDUPE -ne 1, and the default is 1, so it never
+  # showed. The key that matters is the /64, and since 1.11 it is the default.
+  $same64Rows = @($rows | Where-Object { $_.PSObject.Properties['same64'] -and [int]$_.same64 -gt 0 })
+  $same64Tries = 0
+  foreach ($r in $same64Rows) { $same64Tries += [int]$r.same64 }
+  if ($same64Rows.Count -and $DedupePrefix -eq 64) {
+    Write-Host ('same /64 refused during rotation: ' + $same64Tries + ' attempt(s) in ' + $same64Rows.Count + ' rotation(s); the pool already demands a new /64')
+  } elseif ($same64Rows.Count) {
+    Write-Host ('same /64 refused during rotation: ' + $same64Tries + ' attempt(s); WPOOL_DEDUPE_PREFIX is ' + $DedupePrefix + ' (64 is the default since 1.11)')
+  }
+  if ($sharedQuick -ge 2 -and $DedupePrefix -ne 64) { Write-Host 'hint: the limit seems to follow the /64; set WPOOL_DEDUPE_PREFIX=64 (default since 1.11)' }
+  if ($quickTotal -gt 20 -and $DedupePrefix -eq 64) { Write-Host 'hint: run diagnose to tell an IP-bound limit from a time-bound one' }
   $fams = Read-Families
   if ($fams.Count) {
     Write-Host ''
@@ -2075,6 +2151,102 @@ function Invoke-Stats {
       [pscustomobject]@{ Family = $k; Quick = $c.quick; Good = $c.good; Burned = [bool]$c.burned }
     }
     $frows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+  }
+  return 0
+}
+
+# ---- diagnose (v1.11) ---------------------------------------------------------------------------
+# Answers the one question the rotation depends on: does the free limit follow the exit IP, or a
+# clock? It splits every measured exit in rotation-history.jsonl into "never seen before" and
+# "already used", then compares how many of each died within QUICK seconds. Measured 2026-12-15 on
+# this machine: fresh 2/270 quick (0.7%), reused 197/1409 quick (14%) - the limit follows the IP,
+# and the pool was rotating back into exits (and /64s) it had already spent.
+function Invoke-Diagnose {
+  Ensure-Dirs
+  $hist = Join-Path $poolDir 'rotation-history.jsonl'
+  if (-not (Test-Path -LiteralPath $hist)) { Write-Host ('no history yet: ' + $hist); return 0 }
+  $rows = @(Get-Content -LiteralPath $hist -Encoding UTF8 | Where-Object { $_.Trim() } | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_ })
+  if (-not $rows.Count) { Write-Host ('rotation-history.jsonl is empty: ' + $hist); return 0 }
+  $quick = 60
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+  $fresh = @(); $reused = @()
+  $same64Rows = 0; $same64Tries = 0; $noCause = 0; $withCause = 0
+  foreach ($r in $rows) {
+    $b = [string]$r.before; $a = [string]$r.after
+    $l = -1
+    if ($r.PSObject.Properties['livedSec'] -and $null -ne $r.livedSec) { $l = [int]$r.livedSec }
+    if ($r.PSObject.Properties['same64'] -and [int]$r.same64 -gt 0) { $same64Rows++; $same64Tries += [int]$r.same64 }
+    if ($r.PSObject.Properties['cause'] -and [string]$r.cause) { $withCause++ } else { $noCause++ }
+    if ($b -and $l -ge 0) {
+      if ($seen.Contains($b)) { $reused += $l } else { $fresh += $l }
+    }
+    if ($b) { [void]$seen.Add($b) }
+    if ($a) { [void]$seen.Add($a) }
+  }
+  $freshQuick = @($fresh | Where-Object { $_ -lt $quick }).Count
+  $reusedQuick = @($reused | Where-Object { $_ -lt $quick }).Count
+  $freshPct = -1; if ($fresh.Count) { $freshPct = [int][Math]::Round(100.0 * $freshQuick / $fresh.Count) }
+  $reusedPct = -1; if ($reused.Count) { $reusedPct = [int][Math]::Round(100.0 * $reusedQuick / $reused.Count) }
+  $freshMed = -1; if ($fresh.Count) { $fs = @($fresh | Sort-Object); $freshMed = $fs[[int][Math]::Floor($fs.Count / 2)] }
+  $reusedMed = -1; if ($reused.Count) { $rs = @($reused | Sort-Object); $reusedMed = $rs[[int][Math]::Floor($rs.Count / 2)] }
+
+  Write-Host ('rotation history: ' + $rows.Count + ' lines   dedupe key: /' + $(if ($DedupePrefix -eq 64) { '64' } else { '128 (full address)' }))
+  Write-Host ''
+  Write-Host ('does the limit follow the exit IP? (an exit that dies within ' + $quick + ' s of the rotation means the limit came straight back)')
+  $tbl = @(
+    [pscustomobject]@{ Exit = 'never seen before'; Samples = $fresh.Count; Quick = $freshQuick; QuickPct = $(if ($freshPct -lt 0) { '-' } else { [string]$freshPct + '%' }); MedianSec = $freshMed }
+    [pscustomobject]@{ Exit = 'already used'; Samples = $reused.Count; Quick = $reusedQuick; QuickPct = $(if ($reusedPct -lt 0) { '-' } else { [string]$reusedPct + '%' }); MedianSec = $reusedMed }
+  )
+  $tbl | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+
+  # Bursts: rotations that pile up in a short window. 10 min, worst window first.
+  $stamped = @($rows | Where-Object { $_.at } | ForEach-Object { [pscustomobject]@{ t = [DateTime]::Parse([string]$_.at); p = [string]$_.afterPrefix; l = [int]$_.livedSec } } | Sort-Object t)
+  $worst = 0; $worstAt = $null; $worstPrefixes = 0
+  for ($i = 0; $i -lt $stamped.Count; $i++) {
+    $end = $stamped[$i].t.AddMinutes(10)
+    $win = @($stamped[$i..($stamped.Count - 1)] | Where-Object { $_.t -lt $end })
+    if ($win.Count -gt $worst) {
+      $worst = $win.Count
+      $worstAt = $stamped[$i].t
+      $worstPrefixes = @($win | Where-Object { $_.p } | Select-Object -ExpandProperty p -Unique).Count
+    }
+  }
+  if ($worst -ge 3) {
+    Write-Host ('worst burst: ' + $worst + ' rotations in 10 min, on ' + $worstPrefixes + ' different /64, starting ' + $worstAt.ToString('yyyy-MM-dd HH:mm:ss'))
+  }
+
+  Write-Host ''
+  if ($same64Rows -gt 0) {
+    Write-Host ('same /64 refused: ' + $same64Tries + ' attempt(s) over ' + $same64Rows + ' rotation(s)' + $(if ($DedupePrefix -eq 64) { ' (rejected by the current key)' } else { ' (the pool still accepts a new address inside the old /64)' }))
+  } else {
+    Write-Host 'same /64 refused: none recorded (only rotations from warp-pool 1.11 onwards carry this)'
+  }
+  Write-Host ('rotation cause recorded: ' + $withCause + ' with cause, ' + $noCause + ' without (only 1.11 onwards carry it)')
+
+  Write-Host ''
+  $verdict = 'inconclusive'
+  if ($fresh.Count -ge 20 -and $freshPct -ge 0 -and $reusedPct -ge 0) {
+    if ($freshPct -le 5 -and $reusedPct -ge 10) { $verdict = 'ip' }
+    elseif ($freshPct -ge 30) { $verdict = 'time' }
+    else { $verdict = 'mixed' }
+  }
+  switch ($verdict) {
+    'ip' {
+      Write-Host ('VERDICT: the limit follows the exit IP. A /64 nobody used yet came back in ' + $freshPct + '% of the cases; an exit already used, in ' + $reusedPct + '%.')
+      Write-Host '  Rotating works as long as the new exit is really new. Keep WPOOL_DEDUPE_PREFIX=64 and look at "same /64 refused" above: if it is 0 and exits still burn, the rotation is not reaching a new /64.'
+    }
+    'time' {
+      Write-Host ('VERDICT: the limit is not tied to the address. A /64 nobody used yet still came back in ' + $freshPct + '% of the cases.')
+      Write-Host '  Rotating cannot fix this: the quota follows the account or a clock. Prefer switching model (LIMIT_ACTION=provider) or waiting for the reset.'
+    }
+    'mixed' {
+      Write-Host ('VERDICT: mixed. Fresh exits come back in ' + $freshPct + '%, reused in ' + $reusedPct + '%. Freshness helps but is not the whole story.')
+      Write-Host '  Keep the /64 key, and run diagnose again after a day to see which way it moves.'
+    }
+    default {
+      Write-Host ('VERDICT: inconclusive - ' + $fresh.Count + ' fresh exit(s) and ' + $reused.Count + ' reused, need 20 of each.')
+      Write-Host '  Rotate a few times through the launcher and run diagnose again.'
+    }
   }
   return 0
 }
@@ -2438,6 +2610,7 @@ try {
     'boot' { $code = Invoke-Boot }
     'spawn' { $code = Invoke-Spawn }
     'stats' { $code = Invoke-Stats }
+    'diagnose' { $code = Invoke-Diagnose }
     'dashboard' { $code = Invoke-Dashboard }
     'tidy' { $code = Invoke-Tidy }
     'up' { $code = Invoke-Up }

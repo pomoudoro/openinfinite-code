@@ -2,8 +2,14 @@
 
 O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para a mais antiga.
 
-## Em desenvolvimento
+## v2.65.0
 
+Reúne o que estava em desenvolvimento desde a 2.64.0, mais a rodada de 15/12 (rotação por `/64`, causa na rotação, contagem de limites seguidos e `diagnose`):
+
+- **A rotação segue o `/64`, não o endereço** (`warp-pool.ps1` 1.11). Medido no `rotation-history.jsonl` em 15/12 (1682 trocas): uma saída que nunca tinha sido usada bateu o limite em menos de 60 s em 2 de 270 (0,7%); uma saída já usada, em 197 de 1409 (14%). O limite acompanha o prefixo, então `WPOOL_DEDUPE_PREFIX` passa a **64** por padrão: um `rotate` que só muda o sufixo dentro de uma `/64` que já serviu é recusado (conta em `same64` e vira evento `same64-refused`), e dois slots na mesma `/64` contam como o mesmo IP (`status` marca `degraded`). Um `0` gravado por uma configuração antiga também vale 64; `128` mantém a comparação pelo endereço completo.
+- **A rotação diz o que a causou, no console e no histórico.** O marcador do vigia virou `HIT|origem|motivo|linha`; a retomada do Desktop grava `HIT|resume-api|quota|...` e a leitura do log grava `HIT|log|...`. O launcher leva isso ao pool como `-Cause/-Source/-Matched/-Streak`, o `rotation-history.jsonl` guarda `cause/source/matched/streak/same64` e o console mostra `[limite] causa=... padrão=... origem=... seguidas=... saída=...`. Antes, uma retomada que caía de novo no limite aparecia no log como culpa do vigia, e o motivo só existia dentro do `launcher.log`.
+- **Limites seguidos sobrevivem ao reinício** (`quota_streak.txt`, expira em 30 min): a contagem é lida no início de cada troca e incrementada para toda a classe de limite (`WHY=quota`, `watcher`, `ratelimit`). Antes, `:resume_api_ok` e a retomada do CLI zeravam a contagem a cada envio aceito, então nenhuma sequência passava de 1 e o limite por IP nunca era reconhecido como tal.
+- **`warp-pool.ps1 -Action diagnose`:** compara quanto duraram as saídas novas e as reaproveitadas e dá o veredito `ip` (o limite segue a saída), `time` (segue o tempo ou a conta) ou `mixed`/`inconclusive`.
 - **`INICIAR-POOL.bat 4` abre 4 janelas de uma vez**, uma a cada 25 s, cada uma no seu túnel (1 a 8). Medido em 02/12: o pool tinha 4 túneis de pé, mas só 1 trabalhava; os outros 3 ficavam de reserva.
 - **Janela nova não troca de IP à toa** (`warp-pool.ps1` 1.10): o slot que a janela pega fica como está quando está fresco (família boa, IP que ninguém usou). Medido em 02/12: cada janela perdia 5 a 60 s nessa troca, e uma delas saiu de uma família boa (`3cd::61`) para uma queimada (`243c::39c`). Slot ruim no arranque vai primeiro para uma reserva boa, também em janela de terminal.
 - **IP usado não é entregue como novo:** quando uma janela fecha, o IP que ela usou vai para o `burned[]` do slot, e o vigia o troca antes da próxima janela.
