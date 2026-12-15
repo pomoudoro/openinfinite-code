@@ -2,6 +2,14 @@
 
 O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para a mais antiga.
 
+## v2.66.1
+
+Corrige o que a escala de 24 expôs na máquina: o pool ignorava o `config.env` e o `INICIAR-POOL.bat` desistia de abrir as janelas quando o pool ainda não tinha subido.
+
+- **`POOL.bat` lê o config, não a env do launcher**: um launcher aberto exporta `WPOOL_*` para os filhos, e esses valores vencem o `config.env`. Rodar o `POOL.bat` de dentro dele subia `WPOOL_COUNT`/`WPOOL_MAX` antigos (16/16, 24/32) mesmo depois de o config ser reduzido. O `POOL.bat` agora limpa as chaves `WPOOL_*` herdadas antes de chamar o `warp-pool.ps1`.
+- **`INICIAR-POOL.bat` não força 1 janela sem cota**: quando `quotaSlots` era 0 (pool ainda subindo), ele abria uma janela só e saía. Agora mantém o número pedido, avisa que o pool sobe em seguida e aponta o `POOL.bat status` para acompanhar.
+- **Teste determinístico**: o `run-tests.ps1` limpa `WPOOL_*`/`POOL_*` do ambiente antes de rodar; sem isso o teste do teto lia `WPOOL_MAX=16` do launcher e falhava. 165 verificações, 0 falhas.
+
 ## v2.66.0
 
 Destrava a escala do pool: **24 túneis vivos** (teto 32) em vez de 4 a 8, com o custo real de arranque e de ciclo tratado. O plano veio do que a máquina já mostrou: 63 GB de RAM, 7950X3D, 683 identidades `wgcf` criadas e 62 `/64` distintas em 1.689 trocas, 39 delas num único dia. Nada disso era usado porque quatro travas no código paravam em 8.

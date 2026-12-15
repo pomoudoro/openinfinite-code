@@ -2,6 +2,10 @@
 setlocal
 REM POOL.bat - atalhos para o pool de egress WARP (warp-pool.ps1).
 REM Estado: %LOCALAPPDATA%\opencode-infinite
+REM v2.66.1: um launcher aberto exporta WPOOL_* para os filhos. Rodar o POOL.bat de dentro dele
+REM herdava WPOOL_COUNT/WPOOL_MAX antigos, que vencem o config.env e subiam o numero errado de slots.
+REM Limpar aqui faz o script ler sempre o config atual da pasta de estado.
+for %%v in (WPOOL_ENABLE WPOOL_COUNT WPOOL_MAX WPOOL_PORT_BASE WPOOL_HEALTH_SEC WPOOL_LEASE_MIN WPOOL_REGISTER_PER_MIN WPOOL_BOOT_PARALLEL WPOOL_STATUS_PARALLEL WPOOL_DEDUPE_PREFIX WPOOL_FAMILY_DEDUPE WPOOL_FAST_SWAP WPOOL_DEDUPE_TRIES WPOOL_BURNED_TTL_HOURS WPOOL_ROTATE_MODE WPOOL_VERIFY_PROBE WPOOL_ALLOW_WARP_TUNNEL) do set "%%v="
 set "STATE=%LOCALAPPDATA%\opencode-infinite"
 set "POOLPS=%STATE%\warp-pool.ps1"
 set "PS=powershell -NoProfile -ExecutionPolicy Bypass"

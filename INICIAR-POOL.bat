@@ -51,8 +51,8 @@ set "COTAS="
 for /f "usebackq delims=" %%q in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "try{$s=Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'opencode-infinite\pool\pool-status.json') -Raw -Encoding UTF8|ConvertFrom-Json; $q=[int]$s.quotaSlots; if($q -lt 1){$q=[int]$s.up}; if($q -gt 0){[string]$q}else{'0'}}catch{'0'}"`) do set "COTAS=%%q"
 if not defined COTAS exit /b 0
 if %COTAS% LSS 1 (
-  echo   [pool] nenhuma cota viva agora: suba o pool primeiro ^(POOL.bat up^). Abrindo 1 janela.
-  set "JANELAS=1"
+  echo   [pool] nenhuma cota viva ainda: o pool sobe em seguida e as janelas abrem em ondas.
+  echo   [pool] acompanhe com: POOL.bat status
   exit /b 0
 )
 if %JANELAS% GTR %COTAS% (

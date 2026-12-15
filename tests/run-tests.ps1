@@ -5,6 +5,9 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 # Exit code: 0 = all passed, 1 = at least one failure.
 $ErrorActionPreference = 'Stop'
+# v2.66.1: um launcher aberto exporta WPOOL_* para os filhos, e esses valores vencem o config.env do
+# estado de teste. Sem limpar, o teste do teto lia WPOOL_MAX=16 do ambiente e falhava.
+Get-ChildItem Env: | Where-Object { $_.Name -match '^(WPOOL_|POOL_)' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }
 $repo = Split-Path -Parent $PSScriptRoot
 $poolScript = Join-Path $repo 'launcher\warp-pool.ps1'
 $fixture = Join-Path $PSScriptRoot 'fixtures\rotation-history-2026-11-26.jsonl'
