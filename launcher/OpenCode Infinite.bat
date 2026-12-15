@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "OC_QUITTING="
 title opencode-infinity
 REM ============================================================
-REM  OpenCode launcher  (v2.65.0)
+REM  OpenCode launcher  (v2.66.0)
 REM  Multi-egress (WARP / TOR / free HTTP) + dependency bootstrap
 REM  + auto-resume.
 REM  v2.22 - v2.29: every fixed bug carries an inline "REM v2.2x:"
@@ -294,6 +294,14 @@ REM v2.62.1: 1 = the pool may run inside a connected WARP client (measured: each
 set "WPOOL_ALLOW_WARP_TUNNEL=1"
 REM v2.63: a window that finds every slot taken grows the pool up to this many slots.
 set "WPOOL_MAX=8"
+REM v2.66: WPOOL_MAX/WPOOL_COUNT ceiling (the script used to hard-code 16) and how many new identities
+REM per minute the pool may register. 24 slots booted at once hit Cloudflare 429 without the pacing.
+set "WPOOL_MAX_HARD=32"
+set "WPOOL_REGISTER_PER_MIN=8"
+REM v2.66: slots booted in parallel waves (WPOOL_BOOT_PARALLEL) and slots probed in parallel by
+REM 'status' (WPOOL_STATUS_PARALLEL). 24 slots booted one at a time, 25 s each, took 10 minutes.
+set "WPOOL_BOOT_PARALLEL=4"
+set "WPOOL_STATUS_PARALLEL=4"
 REM v2.65: 64 = exits that share the first 64 bits of the IPv6 count as one (dedupe, burned). 0 = full
 REM address. Default 64: measured 15/12 over 1682 rotations, an exit never seen before died within 60 s in
 REM 0.7% of the cases and one already used in 14%. A reconnect keeps the /64 and only changes the suffix,
@@ -995,7 +1003,7 @@ REM path) would reach launcher.log in clear and the support report masks no free
 set "LOG_ARGS=redacted"
 set "LOG_OSV="
 for /f "tokens=*" %%v in ('ver') do if not defined LOG_OSV set "LOG_OSV=%%v"
-call :log "start v2.65.0 args=[%LOG_ARGS%] cwd=%CD% arch=%PROCESSOR_ARCHITECTURE% %LOG_OSV%" boot
+call :log "start v2.66.0 args=[%LOG_ARGS%] cwd=%CD% arch=%PROCESSOR_ARCHITECTURE% %LOG_OSV%" boot
 REM v2.30: one official copy. Setup copies this file to STATE_DIR\app and the opencode
 REM command runs that copy. A duplicate (a second download, "(1)") hands over to it, or
 REM replaces it when it is the newer one.
@@ -6506,7 +6514,7 @@ REM - load config.env into this process; derived values follow the port
 REM N36: only the keys the launcher owns are taken from these files, so a
 REM hand-edited PATH, TEMP, STATE_DIR or COMSPEC cannot replace the environment
 REM of the running launcher.
-set "CFG_KEYS= AUTO_ROTATE CHAT_SNAPSHOT IP_FIND_MAX KEY_MENU KEY_QUIT KEY_ROTATE LIMIT_ACTION LIMIT_MODEL LIMIT_ROT_MAX LOG_ENABLED LOG_MASK_IP LOG_MAX_KB MENU_DEFAULT MULTI_INSTANCE OC_API_BASE OC_APP OC_EGRESS_DEFAULT OC_MODE_DEFAULT OC_MODEL OC_OTHER_WINDOW OCUI_COLOR OCUI_FONT OCUI_FONT_SIZE OCUI_ICONS OCUI_LANG OCUI_THEME ON_CLOSE POOL_ENABLE POOL_INTERVAL POOL_MAX PROBE PROBE_BROKEN_MAX PROBE_MODEL PROXY_API_CHECK PROXY_API_CHECK_URL PROXY_FIXED PROXY_LIST_MIN_BYTES PROXY_LIST_URL PROXY_PORT PROXY_PROBE_TIMEOUT PROXY_ROT_MAX PROXY_TRY_MAX QUOTA_RESUME RESUME_AUTO RESUME_HIDDEN RESUME_MODE RESUME_MSG RESUME_TEXT RESUME_TIMEOUT REUSE_EMPTY ROTATE_COOLDOWN ROTATE_TRIES_MAX TARGET_COUNTRY TARGET_INTERVAL TARGET_MINUTES TARGET_PREFIX TARGET_TRIES TOR_AUTO_INSTALL TOR_BOOTSTRAP_WAIT TOR_HTTP_PORT TOR_SOCKS_PORT TYPE_AHEAD UI_ACC UI_COLOR UPDATE_ASK UPDATE_CHECK VPN_TIMEOUT VPNGATE_COUNTRY VPNGATE_MAX WARP_CALL_TIMEOUT WARP_WAIT WATCH WG_DIR WHERE_TIMEOUT WPOOL_ALLOW_WARP_TUNNEL WPOOL_BURNED_TTL_HOURS WPOOL_COUNT WPOOL_DEDUPE_TRIES WPOOL_ENABLE WPOOL_HEALTH_SEC WPOOL_LEASE_MIN WPOOL_MAX WPOOL_DEDUPE_PREFIX WPOOL_PORT_BASE WPOOL_ROTATE_MODE WPOOL_VERIFY_PROBE WPOOL_WG_DIR "
+set "CFG_KEYS= AUTO_ROTATE CHAT_SNAPSHOT IP_FIND_MAX KEY_MENU KEY_QUIT KEY_ROTATE LIMIT_ACTION LIMIT_MODEL LIMIT_ROT_MAX LOG_ENABLED LOG_MASK_IP LOG_MAX_KB MENU_DEFAULT MULTI_INSTANCE OC_API_BASE OC_APP OC_EGRESS_DEFAULT OC_MODE_DEFAULT OC_MODEL OC_OTHER_WINDOW OCUI_COLOR OCUI_FONT OCUI_FONT_SIZE OCUI_ICONS OCUI_LANG OCUI_THEME ON_CLOSE POOL_ENABLE POOL_INTERVAL POOL_MAX PROBE PROBE_BROKEN_MAX PROBE_MODEL PROXY_API_CHECK PROXY_API_CHECK_URL PROXY_FIXED PROXY_LIST_MIN_BYTES PROXY_LIST_URL PROXY_PORT PROXY_PROBE_TIMEOUT PROXY_ROT_MAX PROXY_TRY_MAX QUOTA_RESUME RESUME_AUTO RESUME_HIDDEN RESUME_MODE RESUME_MSG RESUME_TEXT RESUME_TIMEOUT REUSE_EMPTY ROTATE_COOLDOWN ROTATE_TRIES_MAX TARGET_COUNTRY TARGET_INTERVAL TARGET_MINUTES TARGET_PREFIX TARGET_TRIES TOR_AUTO_INSTALL TOR_BOOTSTRAP_WAIT TOR_HTTP_PORT TOR_SOCKS_PORT TYPE_AHEAD UI_ACC UI_COLOR UPDATE_ASK UPDATE_CHECK VPN_TIMEOUT VPNGATE_COUNTRY VPNGATE_MAX WARP_CALL_TIMEOUT WARP_WAIT WATCH WG_DIR WHERE_TIMEOUT WPOOL_ALLOW_WARP_TUNNEL WPOOL_BURNED_TTL_HOURS WPOOL_COUNT WPOOL_DEDUPE_TRIES WPOOL_MAX_HARD WPOOL_REGISTER_PER_MIN WPOOL_BOOT_PARALLEL WPOOL_STATUS_PARALLEL WPOOL_ENABLE WPOOL_HEALTH_SEC WPOOL_LEASE_MIN WPOOL_MAX WPOOL_DEDUPE_PREFIX WPOOL_PORT_BASE WPOOL_ROTATE_MODE WPOOL_VERIFY_PROBE WPOOL_WG_DIR "
 if exist "%STATE_DIR%\ui.env" for /f "usebackq tokens=1* delims==" %%a in ("%STATE_DIR%\ui.env") do for %%k in (%CFG_KEYS%) do if /i "%%a"=="%%k" set "%%a=%%b"
 call :ui_style
 if not exist "%STATE_DIR%\config.env" goto :cfg_nums
@@ -8065,12 +8073,16 @@ $Schema = @(
   S 'WARP_WAIT' 'WARP' 'WARP wait (s)' 'int' 6 'Seconds to wait after (re)connecting WARP.' 'now' 1 60
   S 'WARP_CALL_TIMEOUT' 'WARP' 'warp-cli timeout (s)' 'int' 15 'Seconds a single warp-cli call may take.' 'now' 5 300
   S 'WPOOL_ENABLE' 'Egress pool' 'Use the egress pool' 'bool' 0 'On: each window claims a WARP tunnel with its own IPv6 exit IP from warp-pool.ps1. Off: the normal egress is used.' 'next launch'
-  S 'WPOOL_COUNT' 'Egress pool' 'Tunnels in the pool' 'int' 4 'How many WARP tunnels the pool keeps up.' 'now' 1 16
+  S 'WPOOL_COUNT' 'Egress pool' 'Tunnels in the pool' 'int' 4 'How many WARP tunnels the pool keeps up. Each tunnel uses about 65 MB; 24 tunnels is about 1.5 GB. Two tunnels in the same /64 count as one exit.' 'now' 1 32
   S 'WPOOL_PORT_BASE' 'Egress pool' 'First pool port' 'port' 42000 'Local port of the first slot; slot N uses base+N.' 'now'
   S 'WPOOL_HEALTH_SEC' 'Egress pool' 'Health check (s)' 'int' 30 'Seconds between checks of the pool daemon.' 'now' 5 600
   S 'WPOOL_LEASE_MIN' 'Egress pool' 'Claim lease (min)' 'int' 15 'A claim is freed as soon as the window or dispatcher that owns it closes. This lease only applies to claims made before v2.62.1, which name no owner process.' 'now' 1 1440
   S 'WPOOL_ALLOW_WARP_TUNNEL' 'Egress pool' 'Pool inside WARP client' 'bool' 1 'On: the pool also starts while the WARP app is connected in tunnel mode. Proxy mode never conflicts with the pool. Off: the pool waits for the WARP app to leave tunnel mode.' 'next launch'
-  S 'WPOOL_MAX' 'Egress pool' 'Most tunnels' 'int' 8 'When every tunnel is taken, a new window adds one more, up to this number. Each tunnel uses about 65 MB.' 'now' 1 16
+  S 'WPOOL_MAX' 'Egress pool' 'Most tunnels' 'int' 8 'When every tunnel is taken, a new window adds one more, up to this number. Each tunnel uses about 65 MB. The real ceiling is how many /64 the WARP hands out, not the machine.' 'now' 1 32
+  S 'WPOOL_MAX_HARD' 'Egress pool' 'Absolute tunnel cap' 'int' 32 'The highest value WPOOL_MAX and WPOOL_COUNT may reach. Raise it only to experiment: 24 live tunnels already burn the /64 supply of a whole day.' 'now' 1 64
+  S 'WPOOL_REGISTER_PER_MIN' 'Egress pool' 'New identities per minute' 'int' 8 'How many wgcf registrations the pool may make per minute, shared by every slot. A first boot of 24 tunnels needs 24 new identities; Cloudflare answers 429 when they arrive back to back.' 'now' 1 30
+  S 'WPOOL_BOOT_PARALLEL' 'Egress pool' 'Tunnels booted at once' 'int' 4 'How many tunnels start at the same time. One at a time was enough for 4; 24 would take 10 minutes. Above 4 the registrations start hitting the per-minute limit anyway.' 'next launch' 1 8
+  S 'WPOOL_STATUS_PARALLEL' 'Egress pool' 'Tunnels checked at once' 'int' 4 'How many tunnels the pool checks in parallel when the status is read. A dead tunnel holds its check for 8 seconds, so this is what keeps POOL.bat status fast with 24 slots.' 'now' 1 8
   S 'WPOOL_DEDUPE_PREFIX' 'Egress pool' 'Compare IPs by range' 'enum' '64' '64 (default) = two tunnels in the same IPv6 range (/64) count as the same exit, so a reconnect that only changes the suffix is not treated as a new IP. 0 = same as 64 (the old default; the range is what the limit follows). 128 = only the full address clashes. Measured: an exit never used died within 60 s in 0.7% of the rotations, one already used in 14%.' 'now' 0 0 @('0', '64', '128')
   S 'WPOOL_FAMILY_DEDUPE' 'Egress pool' 'One tunnel per IP family' 'bool' 1 'On: two free tunnels in the same IP family (for example 2a09:bac5:*:243c::39c) count as a repeat and one of them changes IP, so 4 tunnels are 4 different ranges. A tunnel in use is never changed for this.' 'now'
   S 'WPOOL_FAST_SWAP' 'Egress pool' 'Instant swap on limit' 'bool' 1 'On: when the free limit comes back, a Desktop window moves at once to a free tunnel that is already up in a working family, instead of waiting 10-60 s for its own tunnel to change IP. The old tunnel changes IP in the background.' 'now'
@@ -9814,7 +9826,7 @@ function New-Report {
   $total = 6
   & $A 'OpenCode Infinite - support report'
   & $A ('Generated   ' + (Get-Date).ToString('o'))
-  & $A 'Launcher    v2.65.0'
+  & $A 'Launcher    v2.66.0'
   & $A ('File        ' + $Self)
   try { $fi = Get-Item -LiteralPath $Self; & $A ('Size/date   ' + $fi.Length + ' bytes, ' + $fi.LastWriteTime.ToString('s')); & $A ('SHA-256     ' + (Get-FileHash -LiteralPath $Self -Algorithm SHA256).Hash) } catch { }
   & $A 'Personal data (user name, PC name, e-mails, tokens, passwords, and by default public IPs) is removed from this file. Read it before sharing.'
@@ -10009,7 +10021,7 @@ function Menu-Main {
     @{ L = ($script:I.back + ' Back'); C = 10; H = 'Return to the home screen.' },
     @{ L = ($script:I.err + ' Exit'); C = 6; H = 'Close the launcher.' })
   $head = Header-Lines
-  $r = Show-Menu 'OpenCode' $items ('v2.65.0   ' + $Repo) $head 0
+  $r = Show-Menu 'OpenCode' $items ('v2.66.0   ' + $Repo) $head 0
   if ($r -eq -1) { exit 10 }
   exit $items[$r].C
 }
@@ -10216,7 +10228,7 @@ function Home-Loop {
       $head += ''
     }
     if ($script:Notice) { $head += (P (Style $script:Notice[0]) ($script:I.warn + ' ' + (T $script:Notice[1]))); $head += ''; $script:Notice = $null }
-    $r = Show-Menu 'Main menu' $items ('v2.65.0   ' + $Self) $head $pos $true
+    $r = Show-Menu 'Main menu' $items ('v2.66.0   ' + $Self) $head $pos $true
     if ($r -eq -1) { continue }
     $pos = $r
     Log ('home -> ' + $acts[$r])

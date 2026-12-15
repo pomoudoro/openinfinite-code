@@ -72,8 +72,16 @@ $PoolScript     = Join-Path $State 'warp-pool.ps1'
 $PoolStatusFile = Join-Path $State 'pool\pool-status.json'
 $PoolAvailable  = (Test-Path -LiteralPath $PoolScript) -and (Test-Path -LiteralPath $PoolStatusFile)
 $PoolUp = -1
+$PoolQuota = -1
 if ($PoolAvailable) {
-  try { $PoolUp = [int]((Get-Content -LiteralPath $PoolStatusFile -Raw -Encoding UTF8 | ConvertFrom-Json).up) }
+  try {
+    $st = Get-Content -LiteralPath $PoolStatusFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $PoolUp = [int]$st.up
+    # v2.66: distinct /64 is how many free quotas are actually serving. Two slots in the same /64
+    # spend the same quota, so a worker count above this just piles windows on one exit.
+    if ($null -ne $st.PSObject.Properties['quotaSlots'] -and $null -ne $st.quotaSlots) { $PoolQuota = [int]$st.quotaSlots }
+    elseif ($null -ne $st.PSObject.Properties['distinct']) { $PoolQuota = [int]$st.distinct }
+  }
   catch { $PoolUp = -1 }
 }
 $PoolDowngradeReason = ''
@@ -202,6 +210,13 @@ function Release-PoolClaims {
   }
 }
 $workers = @{}
+# v2.66: one worker per live /64, not per process. Above the quota the extra windows sit on the same
+# exit and hit the limit together, which is exactly what the /64 rule exists to prevent.
+if ($PoolActive -and $PoolQuota -gt 0 -and $Count -gt $PoolQuota) {
+  Write-Host ("Count $Count > $PoolQuota live /64 in the pool; starting $PoolQuota worker(s).")
+  Emit 'pool_count_clamped' @{ asked = $Count; used = $PoolQuota; up = $PoolUp }
+  $Count = $PoolQuota
+}
 for ($i = 1; $i -le $Count; $i++) {
   $inst = Ensure-Instance $i
   $workers[$inst.name] = @{ inst=$inst; busy=$false; proc=$null; capture=$null; item=$null; startedAt=$null; outFile=$null; errFile=$null }

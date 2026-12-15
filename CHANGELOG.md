@@ -2,6 +2,21 @@
 
 O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para a mais antiga.
 
+## v2.66.0
+
+Destrava a escala do pool: **24 túneis vivos** (teto 32) em vez de 4 a 8, com o custo real de arranque e de ciclo tratado. O plano veio do que a máquina já mostrou: 63 GB de RAM, 7950X3D, 683 identidades `wgcf` criadas e 62 `/64` distintas em 1.689 trocas, 39 delas num único dia. Nada disso era usado porque quatro travas no código paravam em 8.
+
+- **Teto do pool virou configuração** (`warp-pool.ps1` 1.12): era um `16` fixo na linha 133. Agora `WPOOL_MAX_HARD` (padrão **32**, máximo 64) limita `WPOOL_COUNT`/`WPOOL_MAX`, e `up` respeita o teto. O teto de crescimento nunca fica abaixo do `WPOOL_COUNT` pedido — com `WPOOL_COUNT=24` e `WPOOL_MAX` velho em 8, o pool subia 8 e empilhava as outras 16 janelas na mesma saída. `WPOOL_PORT_BASE` passou a ser validado contra 65535 (base 42000 cabe 23.535 slots).
+- **Arranque em ondas** (`WPOOL_BOOT_PARALLEL`, padrão 4): 24 slots um de cada vez, 25 s por tentativa, levavam 10 minutos. Os slots são arquivos independentes atrás de um lock por slot, então sobem em processos filhos `-Action start -Slot n`; cada filho faz exatamente o que o caminho antigo fazia e escreve o próprio log `pool\slotNN.log`.
+- **Identidades com ritmo** (`WPOOL_REGISTER_PER_MIN`, padrão 8): 24 registros `wgcf` de uma vez davam 429 em cascata e o slot falhava sem perfil. O orçamento é compartilhado por todos os slots (`pool\register.stamps`, sob o lock do pool), as tentativas passaram de 2 para 4 com espera crescente, e identidade já existente não gasta orçamento.
+- **`status` responde em segundos**: confia no slot que o vigia verificou dentro de `WPOOL_HEALTH_SEC` e mede o resto em paralelo (`WPOOL_STATUS_PARALLEL`, padrão 4) por processos filhos `verify -Slot n`. Antes media 24 slots em fila, 8 s de espera em cada slot morto. A saída ganhou a linha que importa: **`quota slots: 22/24 up in a distinct /64`** — o número de cotas paralelas reais, não de processos.
+- **Ciclo do vigia não cresce com N**: os slots saudáveis são medidos em paralelo antes do laço, que passa a tratar só o que não está fresco (é onde ficam as esperas de 8 s e as reconstruções). O painel só é regravado quando um slot muda de estado ou quando o arquivo tem 10 minutos — antes eram 67 KB de histórico a cada 30 s.
+- **O `verify` também registra `ip-drift`**: quem mede o slot atualiza `claim` e `egress.json` quando a saída muda sozinha, então o Desktop nunca fica com um IP velho só porque quem mediu foi um processo filho.
+- **Painel com o mapa de `/64`**: nova KPI de cotas vivas e a tabela "Faixas /64 (a cota segue a faixa, não o endereço)": uma linha por `/64` vista em 72 h, com túneis em uso, aparições, quanto caíram em menos de 2 min e há quanto tempo foi vista. É a vista que diz se ainda há saída nova antes de abrir mais uma janela.
+- **`INICIAR-POOL.bat 24 [pasta]`**: aceita 1 a 32 janelas, abre em **ondas de 4** (25 s para a primeira, +20 s por onda, 5 s entre as da mesma onda) e limita o número pelas **cotas vivas** (`quotaSlots`), não pelos processos. Sem pool lido, ou sem cota, abre 1 e avisa. Também respeita `WPOOL_MAX` do `config.env`.
+- **O dispatcher para de empilhar janelas na mesma `/64`**: `multi-dispatcher.ps1 -Pool on` clampa `-Count` em `quotaSlots` e grava `pool_count_clamped` quando precisa cortar. 24 workers em 12 cotas eram 12 janelas dividindo o mesmo limite.
+- Definições ganharam `WPOOL_MAX_HARD`, `WPOOL_REGISTER_PER_MIN`, `WPOOL_BOOT_PARALLEL` e `WPOOL_STATUS_PARALLEL`, com as descrições traduzidas nos 7 idiomas. 165 verificações no `tests\run-tests.ps1`.
+
 ## v2.65.0
 
 Reúne o que estava em desenvolvimento desde a 2.64.0, mais a rodada de 15/12 (rotação por `/64`, causa na rotação, contagem de limites seguidos e `diagnose`):

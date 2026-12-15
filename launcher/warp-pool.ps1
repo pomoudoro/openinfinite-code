@@ -8,7 +8,7 @@
 # Never prints PrivateKey or PresharedKey.
 [CmdletBinding()]
 param(
-  [ValidateSet('up','status','claim','release','rotate','verify','down','daemon','reap','grow','boot','spawn','stats','dashboard','tidy','diagnose')]
+  [ValidateSet('up','status','claim','release','rotate','verify','down','daemon','reap','grow','boot','start','spawn','stats','dashboard','tidy','diagnose')]
   [string]$Action = 'status',
   # spawn: the action the detached process runs (boot or daemon).
   [ValidateSet('boot','daemon')]
@@ -65,7 +65,7 @@ $PeerEndpoint = '162.159.192.1:2408'
 # answered on all of these; 162.159.193.1:2408 did not. A rebuilt slot moves to the next one, so
 # an endpoint that stopped answering the slot's handshakes is not retried in a loop.
 $PeerEndpoints = @('162.159.192.1:2408', '188.114.97.1:2408', '162.159.195.1:2408', '162.159.192.1:4500', '188.114.96.1:500')
-$ScriptVersion = '1.11'
+$ScriptVersion = '1.12'
 
 $SelfPath = $MyInvocation.MyCommand.Path
 $State = [IO.Path]::GetFullPath($State)
@@ -130,7 +130,22 @@ $DedupePrefix = EnvOrCfgInt 'WPOOL_DEDUPE_PREFIX' 64
 if ($DedupePrefix -eq 128) { $DedupePrefix = 128 } else { $DedupePrefix = 64 }
 if (-not $PSBoundParameters.ContainsKey('Max')) { $Max = EnvOrCfgInt 'WPOOL_MAX' 8 }
 if ($Max -lt 1) { $Max = 8 }
-if ($Max -gt 16) { $Max = 16 }
+# v1.12: the ceiling used to be a literal 16. It is a setting now (default 32): a 7950X3D with
+# 63 GB runs 24 tunnels without effort, and the real limit is how many /64 the WARP hands out
+# (measured: 62 distinct /64 over 1689 rotations, 39 in the busiest day).
+$MaxHard = EnvOrCfgInt 'WPOOL_MAX_HARD' 32
+if ($MaxHard -lt 1) { $MaxHard = 1 }
+if ($MaxHard -gt 64) { $MaxHard = 64 }
+if ($Max -gt $MaxHard) { $Max = $MaxHard }
+# v1.12: the grow ceiling is never below what the user asked the pool to keep alive. With
+# WPOOL_COUNT=24 and WPOOL_MAX left at 8, 'up' would quietly build 8 tunnels and the other 16
+# windows would pile onto the same exits.
+if ($Max -lt $Count) { $Max = [Math]::Min($Count, $MaxHard) }
+# Ports: slot n listens on PortBase + n, so the count has to fit in the port band.
+if ($PortBase -gt 0 -and ($PortBase + [Math]::Max($Count, $Max)) -gt 65535) {
+  Write-Host ('WPOOL_PORT_BASE ' + $PortBase + ' leaves room for ' + (65535 - $PortBase) + ' slots; lower the count or move the base')
+  exit 2
+}
 
 function Ensure-Dirs {
   foreach ($d in @($State, $poolDir, $claimsDir, $egressDir)) {
@@ -562,6 +577,27 @@ function Update-Uniqueness($slots) {
     }
   }
 }
+# v1.12: a slot the daemon verified within HealthSec is trusted by 'status' and by the claim, instead
+# of being probed again.
+function Test-SlotVerified([int]$n) {
+  $s = Get-Slot $n
+  if ([string]$s.health -ne 'up') { return $false }
+  if (-not $s.PSObject.Properties['verifiedAt'] -or -not $s.verifiedAt) { return $false }
+  try {
+    $age = ((Get-Date) - [DateTime]::Parse([string]$s.verifiedAt)).TotalSeconds
+    return ($age -ge 0 -and $age -lt [Math]::Max(30, $HealthSec))
+  } catch { return $false }
+}
+# v1.12: at 24 slots the number that matters is not how many processes are up, but how many distinct
+# /64 are serving - two slots in the same /64 share one free quota.
+function Get-QuotaSlots($slots) {
+  $live = @($slots | Where-Object { $_.health -eq 'up' -and $_.ip })
+  # UniqKey, not DedupeKey: the family key is wider than the /64 and would merge ranges that carry
+  # separate quotas. The quota follows the /64.
+  $keys = @($live | ForEach-Object { UniqKey ([string]$_.ip) } | Where-Object { $_ } | Sort-Object -Unique)
+  $used = @($slots | ForEach-Object { if ($_.ip) { UniqKey ([string]$_.ip) } } | Where-Object { $_ } | Sort-Object -Unique)
+  return @{ up = $live.Count; distinct = $keys.Count; used = $used.Count; slots = @($slots).Count }
+}
 # Plan item 8: slots past the configured count (left by an earlier, larger 'up' or 'grow') are
 # stopped and their folders removed, unless a live window or dispatcher still holds them.
 function Invoke-RetireExtra([int]$keep) {
@@ -590,10 +626,14 @@ function Write-PoolStatus($slots) {
   }
   $upSlots = @($arr | Where-Object { $_.health -eq 'up' -and $_.ip })
   $up = $upSlots.Count
-  $distinct = @($upSlots | ForEach-Object { $_.ip } | Sort-Object -Unique).Count
+  # v1.12: distinct counts /64 keys, not full addresses - a reconnect that keeps the range is the
+  # same quota. 'quotaSlots' is what a dispatcher may use as a worker count.
+  $distinct = @($upSlots | ForEach-Object { UniqKey ([string]$_.ip) } | Where-Object { $_ } | Sort-Object -Unique).Count
   $o = [ordered]@{
     generatedAt = (Get-Date).ToString('o'); state = $State; portBase = $PortBase;
-    count = $arr.Count; up = $up; distinct = $distinct; slots = $arr
+    count = $arr.Count; configured = $Count; max = $Max;
+    up = $up; distinct = $distinct; quotaSlots = $distinct; dedupePrefix = $DedupePrefix; version = $ScriptVersion;
+    slots = $arr
   }
   Write-Json $statusFile $o
 }
@@ -880,6 +920,55 @@ function Use-Manual([int]$n) {
   Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'profile.conf') -Force
   return $true
 }
+# v1.12: a pool of 24 that boots at once registered 24 devices back to back. Cloudflare starts
+# answering 429 and the slot fails without a profile. Registrations are paced: at most
+# WPOOL_REGISTER_PER_MIN per minute, shared by every process through a timestamp file, with the
+# pool lock. Reused identities (an existing account.toml) cost nothing.
+# v1.12: the pacing rule is a pure function, so the tests can check it without sleeping.
+function Get-RegisterWait($stamps, [int]$perMin, [datetime]$now) {
+  if ($perMin -lt 1) { return 0 }
+  $recent = @()
+  foreach ($x in @($stamps)) {
+    if (-not $x) { continue }
+    try { $t = [DateTime]::Parse([string]$x) } catch { continue }
+    $age = ($now - $t).TotalSeconds
+    if ($age -lt 60 -and $age -ge -5) { $recent += $t }
+  }
+  if ($recent.Count -lt $perMin) { return 0 }
+  $first = @($recent | Sort-Object | Select-Object -First 1)[0]
+  return [int][Math]::Ceiling(60 - ($now - $first).TotalSeconds)
+}
+function Wait-RegisterBudget {
+  $perMin = EnvOrCfgInt 'WPOOL_REGISTER_PER_MIN' 8
+  if ($perMin -lt 1) { $perMin = 1 }
+  if ($perMin -gt 30) { $perMin = 30 }
+  $file = Join-Path $poolDir 'register.stamps'
+  for ($try = 0; $try -lt 60; $try++) {
+    $wait = 0
+    $lk = Lock-Pool 'register' 5000
+    if (-not $lk) { Start-Sleep -Milliseconds 400; continue }
+    try {
+      $now = Get-Date
+      $stamps = @()
+      if (Test-Path -LiteralPath $file) { $stamps = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue | Where-Object { $_ }) }
+      $wait = Get-RegisterWait $stamps $perMin $now
+      if ($wait -le 0) {
+        $recent = @()
+        foreach ($x in $stamps) {
+          try { $t = [DateTime]::Parse([string]$x) } catch { continue }
+          $age = ($now - $t).TotalSeconds
+          if ($age -lt 60 -and $age -ge -5) { $recent += $t }
+        }
+        $out = @($recent | Sort-Object | ForEach-Object { $_.ToString('o') })
+        $out += $now.ToString('o')
+        Set-Content -LiteralPath $file -Value $out -Encoding ASCII
+        return $true
+      }
+    } finally { $lk.Dispose() }
+    if ($wait -gt 0) { Start-Sleep -Seconds ([Math]::Min(15, [Math]::Max(1, $wait))) }
+  }
+  return $false
+}
 function New-WgcfIdentity([int]$n) {
   $bins = Ensure-Bins
   $dir = SlotDir $n
@@ -890,10 +979,13 @@ function New-WgcfIdentity([int]$n) {
   Remove-Item -LiteralPath $prof -Force -ErrorAction SilentlyContinue
   $name = 'warp-pool-' + (SlotName $n)
   $ok = $false
-  for ($i = 1; $i -le 2; $i++) {
+  # 4 tries with backoff: a 429 from the registration endpoint is transient, a single retry was not
+  # enough when several slots asked at the same moment (v1.12).
+  for ($i = 1; $i -le 4; $i++) {
+    [void](Wait-RegisterBudget)
     $rc = Invoke-NativeQuiet -Exe $bins.wgcf -Argv @('register', '--accept-tos', '--config', $acct, '--name', $name, '--model', 'PC')
     if ($rc -eq 0 -and (Test-Path -LiteralPath $acct)) { $ok = $true; break }
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds ([Math]::Min(20, 2 * $i))
   }
   if (-not $ok) { throw ('wgcf register failed for slot ' + $n) }
   $rc = Invoke-NativeQuiet -Exe $bins.wgcf -Argv @('generate', '--config', $acct, '--profile', $prof)
@@ -1273,8 +1365,70 @@ function Get-EffectiveCount([int]$configured) {
   }
   return $eff
 }
+# v1.12: the per-slot start, lifted out of 'up' so the boot can run slots in parallel child
+# processes ('-Action start -Slot n'). Everything it touches is that slot's own files, under the
+# slot lock, so two children never collide.
+function Start-SlotFull([int]$n) {
+  # The daemon of another window may be restarting this slot right now: wait for its lock.
+  $lk = Lock-Slot $n 90000
+  if (-not $lk) { Write-Host ('slot ' + $n + ' is locked by another pool action; skipped'); return $false }
+  try {
+    $s = Get-Slot $n
+    $expected = SlotPort $n
+    if ([int]$s.port -eq $expected -and (Test-SlotProcess $s)) {
+      $m = Measure-Slot $s 8
+      if (-not $m.ok) { Start-Sleep -Seconds 2; $m = Measure-Slot $s 8 }
+      if ($m.ok) {
+        $s.ip = [string]$m.trace.ip
+        $s.colo = [string]$m.trace.colo
+        $s.warp = [string]$m.trace.warp
+        $s.health = 'up'
+        $s.verifiedAt = (Get-Date).ToString('o')
+        Save-Slot $s
+        Write-Host ('slot ' + $n + ' already up on port ' + $expected + ' ip ' + $s.ip)
+        return $true
+      }
+    }
+    Stop-SlotProcess $n | Out-Null
+    $ok = $false
+    # Measured: a slot that gets no handshake reply usually has a stalled UDP path, not a bad
+    # identity -- the same identity and endpoint answer again from a new process (new source
+    # port). So attempt 2 only restarts; attempt 3 registers a new identity.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+      try {
+        $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
+        if ($r.ok) { $ok = $true; break }
+        Write-Event 'slot-attempt' @{ slot = $n; attempt = $attempt; ok = $false; reason = $r.reason }
+        Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' failed: ' + $r.reason)
+      } catch {
+        Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' error: ' + $_.Exception.Message)
+        Write-Event 'slot-error' @{ slot = $n; attempt = $attempt; error = $_.Exception.Message }
+      }
+      Stop-SlotProcess $n | Out-Null
+    }
+    if (-not $ok) {
+      $s = Get-Slot $n
+      $s.health = 'down'
+      $s.ip = ''
+      $s.warp = ''
+      Save-Slot $s
+      Write-Host ('slot ' + $n + ' is down')
+    }
+    return $ok
+  } finally { $lk.Dispose() }
+}
+function Invoke-StartOne {
+  if ($Slot -le 0) { Write-Host 'start requires -Slot'; return 1 }
+  Ensure-Dirs
+  Ensure-Bins | Out-Null
+  if (Start-SlotFull $Slot) { return 0 }
+  return 3
+}
 function Invoke-UpLocked {
   $Count = Get-EffectiveCount $Count
+  # v1.12: WPOOL_MAX is the ceiling for 'up' too, not only for 'grow'.
+  if ($Count -gt $Max) { $Count = $Max }
+  if ($Count -lt 1) { $Count = 1 }
   # Persist the effective base/count so every later action without explicit parameters reuses it.
   Write-Json $poolConfigFile ([ordered]@{ portBase = [int]$PortBase; count = [int]$Count; writtenAt = (Get-Date).ToString('o') })
   if (Test-Path -LiteralPath $stopFlag) { Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue }
@@ -1287,54 +1441,35 @@ function Invoke-UpLocked {
   if ($warpUp) { Write-Event 'warp-client-stacked' @{ tunnelMode = $true; note = 'slots run inside the WARP app tunnel' } }
   Write-UpProgress 0 $Count 'binaries'
   Ensure-Bins | Out-Null
+  # v1.12: one slot at a time was fine for 4. At 24, a slow slot (3 attempts x 25 s) pushed the boot
+  # past 10 minutes. Slots are independent files behind a per-slot lock, so they boot in waves of
+  # WPOOL_BOOT_PARALLEL (4) child processes; each child does exactly what the inline path did.
+  $bootPar = EnvOrCfgInt 'WPOOL_BOOT_PARALLEL' 4
+  if ($bootPar -lt 1) { $bootPar = 1 }
+  if ($bootPar -gt 8) { $bootPar = 8 }
+  if ($env:WPOOL_LIB_ONLY) { $bootPar = 1 }
+  $psx = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $wave = @()
+  $waveSlots = @()
   for ($n = 1; $n -le $Count; $n++) {
     Write-UpProgress ($n - 1) $Count ('slot ' + $n)
-    # The daemon of another window may be restarting this slot right now: wait for its lock.
-    $lk = Lock-Slot $n 90000
-    if (-not $lk) { Write-Host ('slot ' + $n + ' is locked by another pool action; skipped'); continue }
+    if ($bootPar -le 1) { [void](Start-SlotFull $n); continue }
+    $log = Join-Path $poolDir ('boot-' + (SlotName $n) + '.log')
+    $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action start -Slot ' + [string]$n + ' -State "' + $State + '"'
     try {
-      $s = Get-Slot $n
-      $expected = SlotPort $n
-      if ([int]$s.port -eq $expected -and (Test-SlotProcess $s)) {
-        $m = Measure-Slot $s 8
-        if (-not $m.ok) { Start-Sleep -Seconds 2; $m = Measure-Slot $s 8 }
-        if ($m.ok) {
-          $s.ip = [string]$m.trace.ip
-          $s.colo = [string]$m.trace.colo
-          $s.warp = [string]$m.trace.warp
-          $s.health = 'up'
-          $s.verifiedAt = (Get-Date).ToString('o')
-          Save-Slot $s
-          Write-Host ('slot ' + $n + ' already up on port ' + $expected + ' ip ' + $s.ip)
-          continue
-        }
+      $wave += Start-Process -FilePath $psx -ArgumentList $cmd -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
+      $waveSlots += $n
+    } catch { [void](Start-SlotFull $n) }
+    if ($wave.Count -ge $bootPar -or $n -eq $Count) {
+      foreach ($p in $wave) { try { [void]$p.WaitForExit(300000) } catch { } }
+      foreach ($wn in $waveSlots) {
+        $ws = Get-Slot $wn
+        if ($ws.health -eq 'up' -and $ws.ip) { Write-Host ('slot ' + $wn + ' up: ' + [string]$ws.ip) }
+        else { Write-Host ('slot ' + $wn + ' is down (see pool\' + (SlotName $wn) + '.log)') }
       }
-      Stop-SlotProcess $n | Out-Null
-      $ok = $false
-      # Measured: a slot that gets no handshake reply usually has a stalled UDP path, not a bad
-      # identity -- the same identity and endpoint answer again from a new process (new source
-      # port). So attempt 2 only restarts; attempt 3 registers a new identity.
-      for ($attempt = 1; $attempt -le 3; $attempt++) {
-        try {
-          $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
-          if ($r.ok) { $ok = $true; break }
-          Write-Event 'slot-attempt' @{ slot = $n; attempt = $attempt; ok = $false; reason = $r.reason }
-          Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' failed: ' + $r.reason)
-        } catch {
-          Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' error: ' + $_.Exception.Message)
-          Write-Event 'slot-error' @{ slot = $n; attempt = $attempt; error = $_.Exception.Message }
-        }
-        Stop-SlotProcess $n | Out-Null
-      }
-      if (-not $ok) {
-        $s = Get-Slot $n
-        $s.health = 'down'
-        $s.ip = ''
-        $s.warp = ''
-        Save-Slot $s
-        Write-Host ('slot ' + $n + ' is down')
-      }
-    } finally { $lk.Dispose() }
+      $wave = @()
+      $waveSlots = @()
+    }
   }
   Write-UpProgress $Count $Count 'dedupe'
   for ($t = 1; $t -le [Math]::Max(1, $DedupeTries); $t++) {
@@ -1352,33 +1487,44 @@ function Invoke-UpLocked {
   Write-PoolStatus $slots
   Show-Table $slots
   $up = @($slots | Where-Object { $_.health -eq 'up' -and $_.ip }).Count
-  $distinct = @($slots | Where-Object { $_.health -eq 'up' -and $_.ip } | ForEach-Object { $_.ip } | Sort-Object -Unique).Count
+  $distinct = @($slots | Where-Object { $_.health -eq 'up' -and $_.ip } | ForEach-Object { UniqKey ([string]$_.ip) } | Sort-Object -Unique).Count
   if ($up -eq 0) { return 3 }
   if ($up -gt 1 -and $distinct -lt $up) { return 2 }
   return 0
 }
 function Invoke-Status {
   Ensure-Dirs
-  foreach ($n in @(Get-SlotNumbers)) {
-    $s = Get-Slot $n
-    $m = Measure-Slot $s 8
-    if ($m.ok) {
-      $s.ip = [string]$m.trace.ip
-      $s.colo = [string]$m.trace.colo
-      $s.warp = [string]$m.trace.warp
-      $s.health = 'up'
-      $s.verifiedAt = (Get-Date).ToString('o')
-    } else {
-      if (-not (Test-SlotProcess $s) -or -not (Test-Port ([int]$s.port))) { $s.health = 'down' }
-      else { $s.health = 'degraded' }
+  # v1.12: 'status' probed every slot in line (8 s timeout each). With 24 slots and a couple of dead
+  # ones the command took minutes. A slot the daemon verified recently is trusted, and the rest are
+  # verified in parallel by short-lived child processes (verify -Slot n), so status answers in seconds.
+  $nums = @(Get-SlotNumbers)
+  if ($Count -ge 1) { $nums = @($nums | Where-Object { $_ -le $Count }) }
+  $due = @($nums | Where-Object { -not (Test-SlotVerified $_) })
+  if ($due.Count -and -not $env:WPOOL_LIB_ONLY) {
+    $par = EnvOrCfgInt 'WPOOL_STATUS_PARALLEL' 4
+    if ($par -lt 1) { $par = 1 }
+    if ($par -gt 8) { $par = 8 }
+    $psx = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    for ($i = 0; $i -lt $due.Count; $i += $par) {
+      $batch = @($due[$i..([Math]::Min($i + $par - 1, $due.Count - 1))])
+      $procs = @()
+      foreach ($n in $batch) {
+        $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action verify -Slot ' + [string]$n + ' -State "' + $State + '"'
+        try { $procs += Start-Process -FilePath $psx -ArgumentList $cmd -WindowStyle Hidden -PassThru } catch { }
+      }
+      foreach ($p in $procs) { try { [void]$p.WaitForExit(30000) } catch { } }
     }
-    Save-Slot $s
+  } elseif ($due.Count) {
+    foreach ($n in $due) { $s = Get-Slot $n; $m = Measure-Slot $s 8; Save-Slot $s }
   }
   $slots = @(Get-AllSlots)
   Update-Uniqueness $slots
   $slots = @(Get-AllSlots)
   Write-PoolStatus $slots
   Show-Table $slots
+  $qs = Get-QuotaSlots $slots
+  Write-Host ''
+  Write-Host ('quota slots: ' + $qs.distinct + '/' + $qs.up + ' up in a distinct /64 (' + $qs.used + ' /64 in use, ' + $qs.slots + ' slot(s) configured)')
   return 0
 }
 function Invoke-Claim {
@@ -1662,12 +1808,17 @@ function Invoke-Verify {
       Write-Host ('slot ' + $n + ': ' + $m.reason)
       continue
     }
+    # v1.12: the daemon now probes the healthy slots through 'verify' children, so the drift is
+    # detected here too: whoever measures it, the claim and egress.json follow the new exit.
+    $drift = ([string]$s.ip -and [string]$s.ip -ne [string]$m.trace.ip)
+    if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = [string]$s.ip; after = [string]$m.trace.ip; by = 'verify' } }
     $s.ip = [string]$m.trace.ip
     $s.colo = [string]$m.trace.colo
     $s.warp = [string]$m.trace.warp
     $s.health = 'up'
     $s.verifiedAt = (Get-Date).ToString('o')
     Save-Slot $s
+    if ($drift) { Refresh-ClaimIp $n }
     if ($VerifyProbe -gt 0) {
       Start-Sleep -Seconds 1
       $m2 = Measure-Slot $s 8
@@ -1822,6 +1973,39 @@ function Invoke-ReplaceBurned {
     } finally { $lk.Dispose() }
   }
 }
+# v1.12: with 24 slots, probing one by one turned a cycle with a few dead tunnels into minutes
+# (8 s timeout, plus the 3 s confirm). The healthy slots are measured by 'verify' children in
+# waves; the daemon loop then only handles what is still not fresh.
+function Update-HealthParallel {
+  $nums = @(Get-SlotNumbers)
+  if ($Count -ge 1) { $nums = @($nums | Where-Object { $_ -le $Count }) }
+  $due = @($nums | Where-Object { -not (Test-SlotVerified $_) })
+  if ($due.Count -ge 2 -and -not $env:WPOOL_LIB_ONLY) {
+    $par = EnvOrCfgInt 'WPOOL_STATUS_PARALLEL' 4
+    if ($par -lt 1) { $par = 1 }
+    if ($par -gt 8) { $par = 8 }
+    $px = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    for ($i = 0; $i -lt $due.Count; $i += $par) {
+      $batch = @($due[$i..([Math]::Min($i + $par - 1, $due.Count - 1))])
+      $procs = @()
+      foreach ($n in $batch) {
+        $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action verify -Slot ' + [string]$n + ' -State "' + $State + '"'
+        try { $procs += Start-Process -FilePath $px -ArgumentList $cmd -WindowStyle Hidden -PassThru } catch { }
+      }
+      foreach ($p in $procs) { try { [void]$p.WaitForExit(30000) } catch { } }
+    }
+  } elseif ($due.Count) {
+    foreach ($n in $due) {
+      $s = Get-Slot $n
+      $m = Measure-Slot $s 8
+      if ($m.ok) {
+        $s.ip = [string]$m.trace.ip; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
+        $s.health = 'up'; $s.verifiedAt = (Get-Date).ToString('o'); Save-Slot $s
+      }
+    }
+  }
+  return @($nums | Where-Object { -not (Test-SlotVerified $_) })
+}
 function Invoke-Daemon {
   Ensure-Dirs
   if (Test-Path -LiteralPath $stopFlag) {
@@ -1853,10 +2037,13 @@ function Invoke-Daemon {
       if ($pc -and $pc.PSObject.Properties['count']) { try { if ([int]$pc.count -ge 1) { $Count = [int]$pc.count } } catch { } }
       # Owner-gone claims are freed first (see Invoke-Reap: a live owner is never reaped).
       Invoke-Reap | Out-Null
+      $stale = @(Update-HealthParallel)
       foreach ($n in @(Get-SlotNumbers)) {
         if (Test-Path -LiteralPath $stopFlag) { break }
         # Slots past the configured count (left by an earlier, larger 'up') are not resurrected.
         if ($Count -ge 1 -and $n -gt $Count) { continue }
+        # v1.12: the parallel probe above already verified this one inside HealthSec.
+        if ($stale -notcontains $n) { $fails[$n] = 0; continue }
         # Same slot lock as claim/rotate: a rotate in progress is never raced by a restart.
         $lk = Lock-Slot $n 2000
         if (-not $lk) { continue }
@@ -1936,7 +2123,21 @@ function Invoke-Daemon {
       Update-Uniqueness $slots
       $slots = @(Get-AllSlots)
       Write-PoolStatus $slots
-      try { Write-Dashboard | Out-Null } catch { Write-Event 'dashboard-error' @{ error = $_.Exception.Message } }
+      # v1.12: the page rebuilds 72 h of history (67 KB). Rewriting it every 30 s for an unchanged
+      # pool is waste; it is rebuilt when a slot changes state or when the file is 10 min old.
+      $sig = (@($slots | Sort-Object slot | ForEach-Object { [string]$_.slot + ':' + [string]$_.health + ':' + [string]$_.ip }) -join '|')
+      $sigFile = Join-Path $poolDir 'dashboard.sig'
+      $dashFile = Join-Path $poolDir 'dashboard.html'
+      $lastSig = ''
+      try { if (Test-Path -LiteralPath $sigFile) { $lastSig = [IO.File]::ReadAllText($sigFile) } } catch { }
+      $dashOld = $true
+      try { $dashOld = (-not (Test-Path -LiteralPath $dashFile)) -or ((Get-Date) - (Get-Item -LiteralPath $dashFile).LastWriteTime).TotalMinutes -ge 10 } catch { }
+      if ($sig -ne $lastSig -or $dashOld) {
+        try {
+          Write-Dashboard | Out-Null
+          [IO.File]::WriteAllText($sigFile, $sig, (New-Object Text.UTF8Encoding($false)))
+        } catch { Write-Event 'dashboard-error' @{ error = $_.Exception.Message } }
+      }
       Limit-PoolLogs
       $end = (Get-Date).AddSeconds($interval)
       while ((Get-Date) -lt $end -and -not (Test-Path -LiteralPath $stopFlag)) { Start-Sleep -Seconds 1 }
@@ -2427,7 +2628,55 @@ function Write-Dashboard {
     if ($e.data) { $d = (@($e.data.PSObject.Properties | ForEach-Object { $_.Name + '=' + [string]$_.Value }) -join '  ') }
     [void]$rowsE.Append('<tr><td class="n">' + (Fmt-Ago $e.timestamp) + '</td><td>' + (HtmlEnc ([string]$e.type)) + '</td><td class="mono small">' + (HtmlEnc $d) + '</td></tr>')
   }
-  # Summary
+  # v1.12: the /64 map. The quota follows the prefix, so this is the view that answers "how many
+# free exits are left" at 24 slots: one row per /64 seen in the last 72 h, how many times it came
+# back, how often it died in under 2 min, and whether it serves a slot right now.
+$map = @{}
+foreach ($h in @(Read-JsonLines (Join-Path $poolDir 'rotation-history.jsonl') 4000)) {
+  $t = $null
+  try { $t = [DateTime]::Parse([string]$h.at) } catch { continue }
+  if ($t -lt $now.AddHours(-72)) { continue }
+  $pfx = ''
+  if ($h.PSObject.Properties['afterPrefix'] -and $h.afterPrefix) { $pfx = [string]$h.afterPrefix }
+  elseif ($h.after) { $pfx = Get-Prefix64 ([string]$h.after) }
+  if (-not $pfx) { continue }
+  $e = $map[$pfx]
+  if (-not $e) {
+    $e = @{ pfx = $pfx; n = 0; quick = 0; last = $t.ToString('o'); slots = 0; burned = $false }
+    $map[$pfx] = $e
+  }
+  $e.n++
+  $lv = -1
+  try { $lv = [int]$h.livedSec } catch { }
+  if ($lv -ge 0 -and $lv -lt $FamQuickSec) { $e.quick++ }
+  if ($t -gt [DateTime]::Parse([string]$e.last)) { $e.last = $t.ToString('o') }
+}
+$quotaUp = 0
+foreach ($s in $slots) {
+  if (-not $s.ip) { continue }
+  $pfx = Get-Prefix64 ([string]$s.ip)
+  if (-not $pfx) { continue }
+  $e = $map[$pfx]
+  if (-not $e) {
+    $e = @{ pfx = $pfx; n = 0; quick = 0; last = $null; slots = 0; burned = $false }
+    $map[$pfx] = $e
+  }
+  if ($s.health -eq 'up') { $e.slots++ }
+  if (Test-FamilyBad ([string]$s.ip)) { $e.burned = $true }
+}
+$quotaUp = @($map.Values | Where-Object { $_.slots -gt 0 }).Count
+$rowsQ = New-Object Text.StringBuilder
+$inUse = @($map.Values | Where-Object { $_.slots -gt 0 } | Sort-Object { $_.pfx })
+$seen = @($map.Values | Where-Object { $_.slots -le 0 } | Sort-Object @{ Expression = { $_.n }; Descending = $true }, @{ Expression = { $_.last }; Descending = $true })
+foreach ($e in @($inUse + @($seen | Select-Object -First ([Math]::Max(0, 40 - $inUse.Count))))) {
+  $tag = 'warn'; $lbl = 'vista'
+  if ($e.slots -gt 0) { $tag = 'ok'; $lbl = 'em uso' }
+  if ($e.burned) { $tag = 'bad'; $lbl = 'queimada' }
+  $rate = '-'
+  if ($e.n -gt 0) { $rate = [string]([int][Math]::Round(100 * $e.quick / $e.n)) + '%' }
+  [void]$rowsQ.Append('<tr><td class="mono">' + (HtmlEnc ([string]$e.pfx)) + '</td><td><span class="pill ' + $tag + '">' + $lbl + '</span></td><td class="n">' + $e.slots + '</td><td class="n">' + $e.n + '</td><td class="n">' + $rate + '</td><td class="n">' + (Fmt-Ago $e.last) + '</td></tr>')
+}
+# Summary
   $up = @($slots | Where-Object { $_.health -eq 'up' -and $_.ip })
   $burnedUp = @($up | Where-Object { Test-FamilyBad ([string]$_.ip) }).Count
   $med = '-'
@@ -2444,6 +2693,7 @@ function Write-Dashboard {
   $tQuick = 'warn'; if ($quick24 -eq 0) { $tQuick = 'ok' }
   $vD = 'parado'; $tD = 'bad'; if ($daemonOn) { $vD = 'rodando'; $tD = 'ok' }
   $k = (Kpi 'tuneis no ar' ($up.Count.ToString() + ' / ' + $slots.Count) $tUp) +
+(Kpi 'cotas vivas (uma por /64)' ($quotaUp.ToString()) $tFam) +
        (Kpi 'familias diferentes em uso' ($famsUp.Count.ToString()) $tFam) +
        (Kpi 'tuneis em familia queimada' ($burnedUp.ToString()) $tBurn) +
        (Kpi 'trocas instantaneas (24 h)' ($swaps24.ToString()) '') +
@@ -2472,6 +2722,7 @@ th{font-size:12px;color:var(--mut);font-weight:600}tr:last-child td{border-botto
   [void]$sb.Append('<div class="kpis">' + $k + '</div>')
   [void]$sb.Append('<h2>Quanto cada IP durou</h2>' + (Get-LifetimeCharts))
   [void]$sb.Append('<h2>T&uacute;neis</h2><div class="card"><table><tr><th>Slot</th><th>Porta</th><th>IP de sa&iacute;da</th><th>Fam&iacute;lia</th><th>Nota</th><th>Estado</th><th>Janela</th><th>Colo</th><th>IP h&aacute;</th><th>Checado h&aacute;</th></tr>' + $rowsS.ToString() + '</table></div>')
+[void]$sb.Append('<h2>Faixas /64 (a cota segue a faixa, n&atilde;o o endere&ccedil;o &middot; 72 h)</h2><div class="card"><table><tr><th>/64</th><th>Estado</th><th>T&uacute;neis agora</th><th>Apari&ccedil;&otilde;es</th><th>Ca&iacute;ram em menos de 2 min</th><th>Vista h&aacute;</th></tr>' + $rowsQ.ToString() + '</table></div>')
   [void]$sb.Append('<h2>Fam&iacute;lias de IP (&uacute;ltimas ' + $BurnedTtlHours + ' h, melhor primeiro)</h2><div class="card"><table><tr><th>Fam&iacute;lia</th><th>Nota</th><th>Duraram 5 min+</th><th>Ca&iacute;ram em menos de 2 min</th><th>Estado</th><th>Em uso</th><th>&Uacute;ltimo resultado</th></tr>' + $rowsF.ToString() + '</table></div>')
   [void]$sb.Append('<h2>&Uacute;ltimas trocas</h2><div class="card"><table><tr><th>H&aacute;</th><th>Slot</th><th>Fam&iacute;lia antes</th><th>Fam&iacute;lia depois</th><th>O IP antigo durou</th><th>Motivo</th><th>Como</th></tr>' + $rowsR.ToString() + '</table></div>')
   [void]$sb.Append('<h2>Eventos</h2><div class="card"><table><tr><th>H&aacute;</th><th>Evento</th><th>Detalhes</th></tr>' + $rowsE.ToString() + '</table></div>')
@@ -2608,6 +2859,7 @@ try {
   switch ($Action) {
     'grow' { $code = Invoke-Grow }
     'boot' { $code = Invoke-Boot }
+    'start' { $code = Invoke-StartOne }
     'spawn' { $code = Invoke-Spawn }
     'stats' { $code = Invoke-Stats }
     'diagnose' { $code = Invoke-Diagnose }

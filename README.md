@@ -33,12 +33,13 @@ Há dois jeitos de trocar o IP. O instalador pergunta qual você quer, e dá par
 | | **Pool de túneis** *(recomendado)* | **WARP simples** |
 |---|---|---|
 | Para quem | Quer **várias conversas ao mesmo tempo**, ou só quer a troca mais rápida | Usa **uma conversa por vez** |
-| IPs | Cada janela tem o **próprio IP** (4 túneis prontos, até 8) | Um IP só, para o OpenCode inteiro |
+| IPs | Cada janela tem o **próprio IP** (24 túneis prontos, até 32) | Um IP só, para o OpenCode inteiro |
 | Quando o limite chega | Só a janela que bateu troca. A janela do Desktop pula **na hora** para um túnel reserva já testado | Troca o IP de tudo; leva de alguns segundos a ~1 min |
 | Faixas de IP "queimadas" | Aprende quais faixas do WARP voltam ao limite em segundos e foge delas | Pode cair de novo numa faixa ruim |
 | Troca que "não conta" | Recusa um IP que só muda o fim dentro da **mesma faixa `/64`** já usada: é a faixa que o limite segue | Pode receber um IP novo dentro da mesma faixa |
 | Precisa instalar algo a mais? | Não. Na primeira vez baixa sozinho o `wgcf` e o `wireproxy` (~2 min) | Não |
 | Como abrir | `INICIAR-POOL.bat` (direto) ou `INICIAR.bat` → **2 - 5 - 1** | `INICIAR.bat` → **2 - 1 - 1** |
+| Várias janelas | `INICIAR-POOL.bat 24` abre em ondas de 4, limitado pelas cotas vivas (`/64` distintas) | — |
 
 > [!TIP]
 > No menu do launcher o pool aparece com o nome **WIREGUARD** (opção 5). É o mesmo WARP da Cloudflare, mas com vários túneis WireGuard próprios em vez do app.
@@ -46,6 +47,20 @@ Há dois jeitos de trocar o IP. O instalador pergunta qual você quer, e dá par
 **Medido em 15/12, em 1.682 trocas:** um IP nunca usado bateu o limite em menos de 60 s em 2 casos (0,7%); um IP já usado, em 197 (14%). O limite acompanha o **prefixo `/64`**, não o endereço — por isso o pool agora recusa a troca que fica na mesma faixa e escalona para outra identidade. Quer conferir na sua máquina? `POOL.bat diagnose` compara as saídas novas com as reaproveitadas e dá o veredito: `ip` (trocar resolve), `time` (o limite é da conta/relógio e trocar não resolve) ou `mixed`.
 
 O launcher também tem **Tor**, **proxies HTTP grátis** e **VPN Gate**. Use só se o WARP não funcionar na sua rede: são mais lentos ou menos estáveis, e o VPN Gate pede administrador.
+
+### Quantos túneis? (v2.66)
+
+O padrão continua 4 túneis para uma instalação nova. Para uso pesado, **24 túneis vivos com teto 32** — medido nesta máquina (7950X3D, 63 GB): 683 identidades `wgcf` e 62 `/64` distintas em 1.689 trocas, 39 delas num único dia, sem reclamação da Cloudflare. Custo: ~65 MB por túnel e ~0,6 GB por janela do CLI (24 janelas ≈ 15 GB).
+
+```
+POOL.bat up 24        sobe 24 tuneis (ondas de 4; respeita WPOOL_MAX_HARD)
+POOL.bat status       termina com "quota slots: 22/24 up in a distinct /64"
+INICIAR-POOL.bat 24   abre 24 janelas, limitado pelas cotas vivas
+```
+
+Para mudar de vez, em Definições → *Egress pool*: **Tunnels in the pool** = 24, **Most tunnels** = 32. Se você pedir 24 e o teto estiver em 8, o pool sobe 8 e avisa — o `WPOOL_COUNT` manda no arranque, o `WPOOL_MAX` só limita o crescimento automático.
+
+Duas janelas na mesma `/64` dividem o mesmo limite, então o número que conta é **cotas vivas**, não processos. É isso que `POOL.bat status`, o dispatcher e o `INICIAR-POOL.bat` usam para decidir quantas janelas cabem.
 
 ---
 

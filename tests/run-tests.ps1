@@ -438,6 +438,85 @@ Check 'a retomada do Desktop grava a origem resume-api' ([IO.File]::ReadAllText(
 Check 'WPOOL_DEDUPE_PREFIX tem 64 como padrao' ($launcherText -match '(?m)^set "WPOOL_DEDUPE_PREFIX=64"')
 Check 'o classificador nao roda por linha INFO/DEBUG' ($launcherText -match 'if\(\$tls -and \$l -match \$tls -and \$l -notmatch .level=\(INFO\|DEBUG\)')
 
+# ---- 16. escala para 24 slots (warp-pool 1.12) --------------------------------------------------
+Write-Host 'escala 24'
+Check 'versao do pool 1.12' ($ScriptVersion -eq '1.12') $ScriptVersion
+# Quota = /64 distintas, nao processos.
+foreach ($n in 1..4) { $s = Get-Slot $n; $s.owner = $null; $s.burned = @(); $s.ip = ''; $s.health = 'down'; Save-Slot $s }
+Set-TestSlot 1 '2a09:bac1:1100:36a8::39c:3'
+Set-TestSlot 2 '2a09:bac1:1100:36a8::61:1'
+Set-TestSlot 3 '2a09:bac5:f45:9d1::1c:5'
+$sl = @(Get-AllSlots | Sort-Object slot)
+$qs = Get-QuotaSlots $sl
+Check 'quota slots conta /64, nao processos' ($qs.up -eq 3 -and $qs.distinct -eq 2) ('up=' + $qs.up + ' distinto=' + $qs.distinct)
+# status confia no que o vigia acabou de verificar e desconfia do antigo
+$HealthSec = 30
+$s = Get-Slot 1; $s.verifiedAt = (Get-Date).ToString('o'); $s.health = 'up'; Save-Slot $s
+Check 'slot verificado agora esta fresco' (Test-SlotVerified 1)
+$s = Get-Slot 1; $s.verifiedAt = (Get-Date).AddMinutes(-10).ToString('o'); Save-Slot $s
+Check 'slot verificado ha 10 min nao esta fresco' (-not (Test-SlotVerified 1))
+$s = Get-Slot 1; $s.health = 'degraded'; $s.verifiedAt = (Get-Date).ToString('o'); Save-Slot $s
+Check 'slot degradado nunca esta fresco' (-not (Test-SlotVerified 1))
+$s = Get-Slot 1; $s.health = 'up'; Save-Slot $s
+# pool-status.json carrega quotaSlots e o teto, para o dispatcher e o INICIAR-POOL
+Write-PoolStatus @(Get-AllSlots)
+$pst = Get-Content -LiteralPath (Join-Path $poolDir 'pool-status.json') -Raw | ConvertFrom-Json
+Check 'pool-status publica quotaSlots' ([int]$pst.quotaSlots -eq 2 -and [int]$pst.distinct -eq 2) ('quotaSlots=' + $pst.quotaSlots + ' distinct=' + $pst.distinct)
+Check 'pool-status publica o teto e a versao' ([int]$pst.max -eq 8 -and [string]$pst.version -eq '1.12') ('max=' + $pst.max + ' v=' + $pst.version)
+# ritmo de registro: 8 por minuto, sem dormir no teste
+$now = Get-Date
+$stamps = @()
+for ($i = 1; $i -le 8; $i++) { $stamps += $now.AddSeconds(-5 * $i).ToString('o') }
+Check 'orcamento de registro cheio manda esperar' ((Get-RegisterWait $stamps 8 $now) -gt 0) ([string](Get-RegisterWait $stamps 8 $now))
+Check 'registro com 7 no minuto passa direto' ((Get-RegisterWait @($stamps[0..6]) 8 $now) -eq 0)
+Check 'carimbo antigo nao segura o registro' ((Get-RegisterWait @($now.AddMinutes(-3).ToString('o')) 1 $now) -eq 0)
+Check 'teto duro e configuracao, nao 16 fixo' ([IO.File]::ReadAllText($poolScript) -match "WPOOL_MAX_HARD' 32")
+Check 'teto duro nunca passa de 64' ([IO.File]::ReadAllText($poolScript) -match 'MaxHard -gt 64')
+Check 'contagem do up respeita o teto' ([IO.File]::ReadAllText($poolScript) -match 'if \(\$Count -gt \$Max\) \{ \$Count = \$Max \}')
+Check 'porta fora da faixa e recusada antes de subir' ([IO.File]::ReadAllText($poolScript) -match '65535 - \$PortBase')
+Check 'launcher tem o teto duro como padrao' ($launcherText -match '(?m)^set "WPOOL_MAX_HARD=32"')
+Check 'definicoes deixam 32 tuneis' ($launcherText -match "S 'WPOOL_COUNT' 'Egress pool' 'Tunnels in the pool' 'int' 4 '[^']*' 'now' 1 32")
+Check 'definicoes deixam 32 como teto' ($launcherText -match "S 'WPOOL_MAX' 'Egress pool' 'Most tunnels' 'int' 8 '[^']*' 'now' 1 32")
+Check 'ritmo de registro nas definicoes' ($launcherText -match "S 'WPOOL_REGISTER_PER_MIN'")
+$poolBat = [IO.File]::ReadAllText((Join-Path $repo 'INICIAR-POOL.bat'))
+Check 'INICIAR-POOL aceita ate 32 janelas' ($poolBat -match '\[1-9\] \[1-2\]\[0-9\] 3\[0-2\]')
+Check 'INICIAR-POOL abre em ondas de 4' ($poolBat -match '\(%~1-2\)/4')
+Check 'INICIAR-POOL limita pelas cotas vivas' ($poolBat -match 'quotaSlots')
+Check 'INICIAR-POOL respeita WPOOL_MAX' ($poolBat -match 'WPOOL_MAX')
+$disp = [IO.File]::ReadAllText((Join-Path $repo 'launcher\multi-dispatcher.ps1'))
+Check 'dispatcher limita workers as /64 vivas' ($disp -match 'PoolQuota' -and $disp -match 'pool_count_clamped')
+# v1.12: boot em ondas, acao interna 'start', teto que acompanha o COUNT pedido
+$poolSrc = [IO.File]::ReadAllText($poolScript)
+Check 'acao start existe no ValidateSet' ($poolSrc -match "'boot','start','spawn'")
+Check 'start roda o slot isolado' ($poolSrc -match 'Invoke-StartOne \}')
+Check 'Start-SlotFull pega o lock do slot' ($poolSrc -match '(?m)^function Start-SlotFull\(\[int\]\$n\) \{[\s\S]{0,200}?Lock-Slot \$n')
+Check 'up sobe em ondas de WPOOL_BOOT_PARALLEL' ($poolSrc -match "WPOOL_BOOT_PARALLEL' 4")
+Check 'onda espera os filhos antes do proximo lote' ($poolSrc -match 'WaitForExit\(300000\)')
+Check 'teto acompanha o COUNT pedido' ($poolSrc -match 'if \(\$Max -lt \$Count\) \{ \$Max = \[Math\]::Min\(\$Count, \$MaxHard\) \}')
+Check 'daemon mede os slots em paralelo' ($poolSrc -match 'Update-HealthParallel' -and $poolSrc -match '\$stale -notcontains \$n')
+Check 'verify tambem registra ip-drift' ($poolSrc.Contains("ip-drift' @{ slot = ") -and $poolSrc.Contains("by = 'verify'"))
+Check 'painel nao e regravado sem mudanca' ($poolSrc -match 'dashboard\.sig' -and $poolSrc -match '\$sig -ne \$lastSig')
+Check 'painel mostra as cotas vivas' ((Write-Dashboard) -and ([IO.File]::ReadAllText((Join-Path $poolDir 'dashboard.html')) -match 'cotas vivas'))
+Check 'painel tem o mapa de /64' ([IO.File]::ReadAllText((Join-Path $poolDir 'dashboard.html')) -match 'Faixas /64')
+# as 6 descricoes novas do painel de Definicoes existem nos 7 idiomas
+$newKeys = @(
+  'Two tunnels in the same /64 count as one exit.',
+  'The real ceiling is how many /64 the WARP hands out, not the machine.',
+  '24 live tunnels already burn the /64 supply of a whole day.',
+  'Cloudflare answers 429 when they arrive back to back.',
+  'Above 4 the registrations start hitting the per-minute limit anyway.',
+  'keeps POOL.bat status fast with 24 slots.'
+)
+$langMissing = @()
+foreach ($lf in Get-ChildItem (Join-Path $repo 'launcher\langs') -Filter *.json) {
+  if ($lf.BaseName -eq 'en') { continue }
+  $raw = [IO.File]::ReadAllText($lf.FullName, [Text.Encoding]::UTF8)
+  foreach ($k in $newKeys) { if (-not $raw.Contains($k)) { $langMissing += ($lf.BaseName + ':' + $k.Substring(0, 24)) } }
+}
+Check 'as descricoes novas estao nos 7 idiomas' ($langMissing.Count -eq 0) ($langMissing -join ' ')
+Check 'definicoes expoem as ondas de boot' ($launcherText -match "S 'WPOOL_BOOT_PARALLEL' 'Egress pool' 'Tunnels booted at once' 'int' 4 '[^']*' 'next launch' 1 8")
+Check 'definicoes expoem o paralelismo do status' ($launcherText -match "S 'WPOOL_STATUS_PARALLEL' 'Egress pool' 'Tunnels checked at once' 'int' 4 '[^']*' 'now' 1 8")
+
 Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 Write-Host ('passaram: ' + $script:passes + '   falharam: ' + $script:fails)
