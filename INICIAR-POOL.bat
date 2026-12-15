@@ -9,6 +9,8 @@ REM Com varias janelas: a 1a fica com o app Desktop, as outras abrem o OpenCode 
 REM v2.66: as janelas abrem em ondas de 4 (25 s para a 1a, +20 s por onda, 5 s entre as da mesma
 REM onda) e o numero e limitado pelas cotas vivas do pool (slots up em /64 distintas), nao pelo
 REM numero de processos: duas janelas na mesma /64 dividem o mesmo limite.
+REM v2.66.2: a janela principal sobe o pool (WPOOL_COUNT do config) e espera as cotas antes de abrir
+REM as extras, entao a primeira janela ja nasce presa a um slot em vez de cair no egress direto.
 REM O shift desloca tambem o %0: guarda o caminho deste arquivo antes de ler os argumentos.
 set "OCP_SELF=%~f0"
 set "OCP_DIR=%~dp0"
@@ -35,6 +37,13 @@ REM Teto do pool: WPOOL_MAX no config.env manda mais que o pedido.
 set "OCP_MAX="
 if exist "%STATEDIR%\config.env" for /f "usebackq tokens=1,2 delims==" %%a in ("%STATEDIR%\config.env") do if /i "%%a"=="WPOOL_MAX" set "OCP_MAX=%%b"
 if defined OCP_MAX if %JANELAS% GTR %OCP_MAX% set "JANELAS=%OCP_MAX%"
+REM Pool desligado nas Definicoes: nao adianta subir, avisa e segue no egress atual.
+set "OCP_EN="
+if exist "%STATEDIR%\config.env" for /f "usebackq tokens=1,2 delims==" %%a in ("%STATEDIR%\config.env") do if /i "%%a"=="WPOOL_ENABLE" set "OCP_EN=%%b"
+REM v2.66.2: a janela principal sobe o pool e espera as cotas antes de abrir as extras. Antes ela abria
+REM a primeira em 25 s enquanto o pool levava ~2 min: a janela fazia claim, nao achava slot e caia no
+REM egress direto. As janelas filhas (--espera) nao sobem nada.
+if not defined ESPERA call :ocp_pool_up
 REM Cotas vivas: limitar janelas ao que o pool entrega de fato (WPOOL_MAX=1 nao abre 24).
 if %JANELAS% GTR 1 call :ocp_cotas
 if defined ESPERA (
@@ -45,10 +54,51 @@ if %JANELAS% GTR 1 for /l %%I in (2,1,%JANELAS%) do call :abrir_extra %%I
 call "%OCP_DIR%INICIAR.bat" --pool
 exit /b %errorlevel%
 
+REM Sobe o pool pelo config (WPOOL_COUNT) e espera pelo menos uma cota viva. O 'up' e sincrono e ja
+REM grava o pool-status.json ao terminar; a espera cobre o caso de o daemon ainda estar subindo.
+REM Sem cota nenhuma depois de ~3 min, nao abre N janelas no escuro: cai para 1 e avisa.
+:ocp_pool_up
+set "OCP_PS=%STATEDIR%\warp-pool.ps1"
+if not exist "%OCP_PS%" exit /b 0
+if "%OCP_EN%"=="0" (
+  echo   [pool] pool desligado nas Definicoes ^(WPOOL_ENABLE=0^): seguindo no egress atual.
+  echo   [pool] para abrir nos tuneis: POOL.bat up ^(ou Definicoes - Pool de tuneis^).
+  exit /b 0
+)
+REM Pool ja de pe com cotas: nao repete a subida, que leva minutos e mexe nos slots.
+call :ocp_read_cotas
+if not defined COTAS set "COTAS=0"
+if %COTAS% GEQ 1 (
+  echo   [pool] %COTAS% cota^(s^) ja no ar.
+  exit /b 0
+)
+echo   [pool] subindo os tuneis antes das janelas...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%OCP_PS%" -Action up -State "%STATEDIR%"
+set /a OCP_T=0
+:ocp_wait
+call :ocp_read_cotas
+if not defined COTAS set "COTAS=0"
+if %COTAS% GEQ 1 (
+  echo   [pool] %COTAS% cota^(s^) viva^(s^): abrindo as janelas.
+  exit /b 0
+)
+set /a OCP_T+=1
+if %OCP_T% GEQ 30 (
+  echo   [pool] nenhuma cota viva depois da subida: abrindo 1 janela no egress atual.
+  set "JANELAS=1"
+  exit /b 0
+)
+timeout /t 6 /nobreak >nul
+goto :ocp_wait
+
 REM Le quantas cotas o pool tem de pe (slots up em /64 distintas). Sem pool lido, nao mexe.
-:ocp_cotas
+:ocp_read_cotas
 set "COTAS="
 for /f "usebackq delims=" %%q in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "try{$s=Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'opencode-infinite\pool\pool-status.json') -Raw -Encoding UTF8|ConvertFrom-Json; $q=[int]$s.quotaSlots; if($q -lt 1){$q=[int]$s.up}; if($q -gt 0){[string]$q}else{'0'}}catch{'0'}"`) do set "COTAS=%%q"
+exit /b 0
+
+:ocp_cotas
+call :ocp_read_cotas
 if not defined COTAS exit /b 0
 if %COTAS% LSS 1 (
   echo   [pool] nenhuma cota viva ainda: o pool sobe em seguida e as janelas abrem em ondas.

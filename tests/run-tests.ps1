@@ -443,7 +443,9 @@ Check 'o classificador nao roda por linha INFO/DEBUG' ($launcherText -match 'if\
 
 # ---- 16. escala para 24 slots (warp-pool 1.12) --------------------------------------------------
 Write-Host 'escala 24'
-Check 'versao do pool 1.12' ($ScriptVersion -eq '1.12') $ScriptVersion
+Check 'versao do pool 1.13' ($ScriptVersion -eq '1.13') $ScriptVersion
+# v1.13: 'up' le o numero de slots do config, nao do pool-config.json de uma subida antiga.
+Check 'up le o count do config, nao do pool-config antigo' ((Get-Content -LiteralPath $poolScript -Raw) -match "@\('up', 'boot'\) -notcontains .Action")
 # Quota = /64 distintas, nao processos.
 foreach ($n in 1..4) { $s = Get-Slot $n; $s.owner = $null; $s.burned = @(); $s.ip = ''; $s.health = 'down'; Save-Slot $s }
 Set-TestSlot 1 '2a09:bac1:1100:36a8::39c:3'
@@ -465,7 +467,7 @@ $s = Get-Slot 1; $s.health = 'up'; Save-Slot $s
 Write-PoolStatus @(Get-AllSlots)
 $pst = Get-Content -LiteralPath (Join-Path $poolDir 'pool-status.json') -Raw | ConvertFrom-Json
 Check 'pool-status publica quotaSlots' ([int]$pst.quotaSlots -eq 2 -and [int]$pst.distinct -eq 2) ('quotaSlots=' + $pst.quotaSlots + ' distinct=' + $pst.distinct)
-Check 'pool-status publica o teto e a versao' ([int]$pst.max -eq 8 -and [string]$pst.version -eq '1.12') ('max=' + $pst.max + ' v=' + $pst.version)
+Check 'pool-status publica o teto e a versao' ([int]$pst.max -eq 8 -and [string]$pst.version -eq '1.13') ('max=' + $pst.max + ' v=' + $pst.version)
 # ritmo de registro: 8 por minuto, sem dormir no teste
 $now = Get-Date
 $stamps = @()

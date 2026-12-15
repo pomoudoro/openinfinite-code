@@ -65,7 +65,7 @@ $PeerEndpoint = '162.159.192.1:2408'
 # answered on all of these; 162.159.193.1:2408 did not. A rebuilt slot moves to the next one, so
 # an endpoint that stopped answering the slot's handshakes is not retried in a loop.
 $PeerEndpoints = @('162.159.192.1:2408', '188.114.97.1:2408', '162.159.195.1:2408', '162.159.192.1:4500', '188.114.96.1:500')
-$ScriptVersion = '1.12'
+$ScriptVersion = '1.13'
 
 $SelfPath = $MyInvocation.MyCommand.Path
 $State = [IO.Path]::GetFullPath($State)
@@ -179,6 +179,9 @@ function Write-Json([string]$path, $obj) {
 }
 # Effective pool config persisted by 'up'. An explicit parameter always wins; otherwise the
 # persisted values win over config.json defaults so status/rotate/down/verify/daemon keep the base.
+# v1.13: 'up' and 'boot' are the exception on the count. They used to read the count from this file,
+# so a pool-config.json written by an earlier 24-slot run kept forcing 24 after the config was
+# reduced, and the only way out was deleting the file by hand. A start reads the count from config.
 $persistedCfg = Read-Json $poolConfigFile
 if ($persistedCfg) {
   if (-not $PSBoundParameters.ContainsKey('PortBase') -and $persistedCfg.PSObject.Properties['portBase']) {
@@ -187,7 +190,7 @@ if ($persistedCfg) {
       if ($v -gt 0 -and ($v + [Math]::Max(1, [int]$Count)) -le 65535) { $PortBase = $v }
     } catch { }
   }
-  if (-not $PSBoundParameters.ContainsKey('Count') -and $persistedCfg.PSObject.Properties['count']) {
+  if (-not $PSBoundParameters.ContainsKey('Count') -and $persistedCfg.PSObject.Properties['count'] -and @('up', 'boot') -notcontains $Action) {
     try {
       $v = [int]$persistedCfg.count
       if ($v -ge 1 -and ([int]$PortBase + $v) -le 65535) { $Count = $v }
@@ -1801,6 +1804,13 @@ function Invoke-Verify {
   foreach ($n in $nums) {
     $s = Get-Slot $n
     $m = Measure-Slot $s 8
+    # v1.13: one lost trace on a live tunnel is a slow path, not a dead slot. The daemon already
+    # confirms before calling a slot degraded; 'verify' now does the same, so quotaSlots (and the
+    # INICIAR-POOL clamp that reads it) do not undercount an exit that still passes traffic.
+    if (-not $m.ok -and $m.reason -eq 'no trace' -and (Test-SlotProcess $s) -and (Test-Port ([int]$s.port))) {
+      Start-Sleep -Seconds 3
+      $m = Measure-Slot $s 10
+    }
     if (-not $m.ok) {
       if (-not (Test-SlotProcess $s) -or -not (Test-Port ([int]$s.port))) { $s.health = 'down'; $dead = $true }
       else { $s.health = 'degraded'; $bad = $true }

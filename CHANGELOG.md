@@ -2,6 +2,15 @@
 
 O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para a mais antiga.
 
+## v2.66.2
+
+Agora o `INICIAR-POOL.bat` abre as janelas **depois** de o pool ter cotas, e o `up` obedece o `WPOOL_COUNT` do config.
+
+- **`INICIAR-POOL.bat` sobe o pool primeiro**: a janela principal chamava `INICIAR.bat --pool` e só esperava 25 s, enquanto o pool leva ~2 min para subir. A primeira janela fazia `claim`, não achava slot e caía no egress direto — o pool ficava de enfeite. Agora ele sobe os túneis, espera `quotaSlots >= 1` (até 3 min) e só então abre as janelas, limitadas às `/64` vivas. Se o pool já está de pé, não repete a subida.
+- **`warp-pool.ps1` 1.13**: `up` e `boot` leem o número de slots do `config.env`/`config.json`, não do `pool-config.json` gravado por uma subida anterior. Antes, um `pool-config.json` de uma execução com 24 slots continuava forçando 24 depois de o config ser reduzido — e a única saída era apagar o arquivo na mão. `status`, `rotate`, `down`, `verify` e o daemon continuam usando o persistido.
+- **`verify` confirma antes de chamar de degradado**: um trace perdido num túnel vivo é caminho lento, não slot morto. O daemon já confirmava; o `verify` agora faz o mesmo antes de gravar `degraded`. Sem isso o `quotaSlots` publicava 1 cota onde havia 2 slots passando tráfego, e o `INICIAR-POOL` abria menos janelas do que o pool servia.
+- **Testes**: verificação de que o `up` ignora o count persistido. 166 verificações, 0 falhas.
+
 ## v2.66.1
 
 Corrige o que a escala de 24 expôs na máquina: o pool ignorava o `config.env` e o `INICIAR-POOL.bat` desistia de abrir as janelas quando o pool ainda não tinha subido.
