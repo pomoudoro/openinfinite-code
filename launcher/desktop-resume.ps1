@@ -29,10 +29,27 @@ function Log([string]$Message) {
     try { Add-Content -LiteralPath $launchLog -Encoding OEM -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [resume-api] ' + $Message) } catch {}
 }
 function Emit([string]$Type, $Data) {
-    try {
-        $o = [ordered]@{ timestamp = [DateTime]::UtcNow.ToString('o'); type = $Type; data = $Data }
-        [IO.File]::AppendAllText($events, (ConvertTo-Json -InputObject $o -Compress -Depth 6) + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-    } catch {}
+    $o = [ordered]@{ timestamp = [DateTime]::UtcNow.ToString('o'); type = $Type; data = $Data }
+    $line = (ConvertTo-Json -InputObject $o -Compress -Depth 6) + [Environment]::NewLine
+    $lockPath = $events + '.lock'
+    $enc = New-Object Text.UTF8Encoding($false)
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $lk = $null
+        try {
+            $end = (Get-Date).AddMilliseconds(1500)
+            while ($true) {
+                try { $lk = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); break }
+                catch [IO.IOException] { if ((Get-Date) -ge $end) { throw }; Start-Sleep -Milliseconds 25 }
+            }
+            [IO.File]::AppendAllText($events, $line, $enc)
+            return
+        } catch {
+            if ($attempt -eq 2) { try { [Console]::Error.WriteLine('warn: event log append failed: ' + $_.Exception.Message) } catch { } }
+            else { Start-Sleep -Milliseconds 25 }
+        } finally {
+            if ($lk) { try { $lk.Dispose() } catch { } }
+        }
+    }
 }
 function Quote([string]$v) {
     if ($v -notmatch '[\s"]') { return $v }

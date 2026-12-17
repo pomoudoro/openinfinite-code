@@ -2,6 +2,18 @@
 
 O que mudou em cada versão do launcher e do `warp-pool.ps1`, da mais nova para a mais antiga.
 
+## v2.67.1
+
+Auditoria do pool WireGuard/WARP (`warp-pool.ps1` 1.16): escrita atômica, locks e transações sob concorrência, rotação/swap/reap/grow sem janelas de corrida, gate de rotação confiável e documentação corrigida.
+
+- **Escrita atômica e locks (`warp-pool.ps1` 1.16):** `Write-Json`/textos gravam em `.tmp` único (pid + guid), UTF-8 sem BOM, com replace/move e retry; acabou o `.tmp` fixo que gerava os erros de "arquivo em uso/inexistente" em `recovery-events.jsonl`. Locks de arquivo por caminho (`<arquivo>.lock`, reentrantes) e de slot em ordem crescente; leitura com retry curto em sharing violation e `Read-LinesShared` para logs. `multi-dispatcher.ps1`, `desktop-resume.ps1` e `device-reset.ps1` passam a append em `recovery-events.jsonl` com o mesmo lock e 3 tentativas.
+- **Status, verify e daemon:** medição fora do lock do slot, revalidação de pid/pidStart/ip sob lock e gravação de slot + claim/egress juntos; corrigida a contagem dupla de falha no daemon, o retry sem `Refresh-ClaimIp` em drift, a falta de lock em `Limit-LogFile` e o `Update-Uniqueness` agora trava cada slot.
+- **Rotação e swap transacionais:** `Rotate-Slot` vira wrapper com lock sobre `Rotate-SlotLocked`; `Invoke-Rotate` segura um único lock (sem janela) e o swap usa locks dos dois slots em ordem crescente com medição fora deles. IP antigo só é queimado e `ipSince` só é zerado quando a troca obtém saída nova válida; falha mantém IP e `ipSince`. Swap e claim/egress/release/reap só removem ou movem o que ainda corresponde ao snapshot, e o `reap` queima o IP como `used` nos dois laços. `Use-Manual` define `identity=manual`; `Write-RunConf` normaliza antes de persistir e grava atômico; cooldown de rotação automática fica em `slot.json` (`lastSelfRotateAt`).
+- **Queimados, exaustão e gate:** `Test-IpBurnedInSlot` centraliza a checagem por `/64`, `Add-Burned` deduplica por chave mantendo o menor `until` e `Get-BurnedIps` deduplica. `Test-PoolExhausted` vira diagnóstico (não conclui exaustão por histórico; `exhausted=false`, `available64` = `/64` up utilizáveis, `nextFreeAt` = menor `until` de quota viva) e o gate fica só em `Test-RotateDry`, que lê o histórico inteiro, aceita linhas legadas sem `reason`/vazias, ignora malformadas e valida `ok`, prefixos, família e queimados.
+- **Famílias e calendário:** `Import-FamilyHistory` aceita linha legada e `reason=""` como quota/watcher; `Add-FamilyOutcome` roda sob lock com prune/TTL e gravação atômica; histórico e calendário leem por `Read-LinesShared`.
+- **Grow, spawn e logs:** `Invoke-Grow` só persiste `count` em `pool-config.json` depois que o slot sobe (restaura estado em falha e emite `grow-config-failed`); spawn e reload usam `Get-PoolChildArgs` com todos os parâmetros; log de boot em `pool\boot-slotNN.log`; `Limit-LogFile` usa lock, troca atômica, sobrescreve `.1` (uma geração) e emite `log-trimmed` depois de soltar o lock.
+- **Docs e testes:** `docs/pool.md` documenta exit 9, `boot-slotNN.log`, `.1` sobrescrito, locks e eventos novos. A suíte cobre escrita/lock concorrente entre processos, `Limit-LogFile` concorrente, `Test-RotateDry`, rotação falha/sucesso, swap atômico/recusa, reap com `used`, grow em falha, args de filhos e famílias legadas: 285 verificações, 0 falhas.
+
 ## v2.67.0
 
 Agentes do orquestrador completos para a V2 do OpenCode: cada um com modelo, limite de passos e contenção de ferramentas, mais dois subagentes novos e um guia para agentes no repositório. No pool, queima por motivo com TTL próprio, calendário de quota, parada por exaustão, gate empírico de rotação e múltiplos `.conf` WireGuard por slot.

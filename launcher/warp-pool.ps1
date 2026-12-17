@@ -65,7 +65,7 @@ $PeerEndpoint = '162.159.192.1:2408'
 # answered on all of these; 162.159.193.1:2408 did not. A rebuilt slot moves to the next one, so
 # an endpoint that stopped answering the slot's handshakes is not retried in a loop.
 $PeerEndpoints = @('162.159.192.1:2408', '188.114.97.1:2408', '162.159.195.1:2408', '162.159.192.1:4500', '188.114.96.1:500')
-$ScriptVersion = '1.13'
+$ScriptVersion = '1.16'
 
 $SelfPath = $MyInvocation.MyCommand.Path
 $State = [IO.Path]::GetFullPath($State)
@@ -195,30 +195,207 @@ function Ensure-Dirs {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
   }
 }
-function Write-Event([string]$type, $data) {
+$script:lockHeld = $null
+function Close-LockToken([string]$key) {
+  if ($null -eq $script:lockHeld -or -not $script:lockHeld.ContainsKey($key)) { return }
+  $e = $script:lockHeld[$key]
+  $e.Refs = [int]$e.Refs - 1
+  if ($e.Refs -le 0) {
+    try { $e.Stream.Dispose() } catch { }
+    [void]$script:lockHeld.Remove($key)
+  }
+}
+function New-LockToken([string]$key) {
+  $tok = New-Object psobject
+  $tok | Add-Member -MemberType NoteProperty -Name Key -Value $key
+  $tok | Add-Member -MemberType ScriptMethod -Name Dispose -Value { Close-LockToken $this.Key }
+  return $tok
+}
+function Lock-File([string]$path, [int]$timeoutMs) {
+  if ($null -eq $script:lockHeld) { $script:lockHeld = @{} }
+  $key = [IO.Path]::GetFullPath($path).ToLowerInvariant()
+  # Reentrant inside one process (wrapper + inner function): the file handle stays exclusive to
+  # other processes until the outermost token is disposed.
+  if ($script:lockHeld.ContainsKey($key)) {
+    $script:lockHeld[$key].Refs = [int]$script:lockHeld[$key].Refs + 1
+    return (New-LockToken $key)
+  }
+  $end = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
+  $dir = Split-Path -Parent $path
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) { try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { } }
+  while ($true) {
+    try {
+      $fs = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      $script:lockHeld[$key] = @{ Refs = 1; Stream = $fs }
+      return (New-LockToken $key)
+    } catch [IO.IOException] {
+      if ((Get-Date) -ge $end) { return $null }
+      Start-Sleep -Milliseconds 100
+    } catch { return $null }
+  }
+}
+function Lock-Slots([int[]]$nums, [int]$timeoutMs) {
+  $uniq = @($nums | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
+  $held = @()
+  $deadline = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
+  foreach ($n in $uniq) {
+    $rem = [int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
+    $lk = Lock-Slot ([int]$n) $rem
+    if (-not $lk) {
+      foreach ($h in $held) { try { $h.Dispose() } catch { } }
+      return $null
+    }
+    $held += $lk
+  }
+  return ,$held
+}
+function Dispose-Locks($locks) {
+  foreach ($l in @($locks)) { if ($l) { try { $l.Dispose() } catch { } } }
+}
+# Shared-read text with retry: a writer appending or an atomic replace never makes a reader fail.
+# Windows File.Replace can expose a brief gap where the target name does not exist; a missing
+# path is retried for a short grace before being reported as absent.
+function Read-FileText([string]$path, [int]$timeoutMs = 1000) {
+  $end = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
+  $missEnd = (Get-Date).AddMilliseconds(30)
+  while ($true) {
+    $fs = $null; $sr = $null
+    try {
+      $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+      $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+      $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+      return $sr.ReadToEnd()
+    } catch [IO.FileNotFoundException] {
+      if ((Get-Date) -ge $missEnd) { return $null }
+      Start-Sleep -Milliseconds 5
+    } catch [IO.DirectoryNotFoundException] {
+      if ((Get-Date) -ge $missEnd) { return $null }
+      Start-Sleep -Milliseconds 5
+    } catch [IO.IOException] {
+      if ((Get-Date) -ge $end) { throw }
+      Start-Sleep -Milliseconds 25
+    } catch [System.UnauthorizedAccessException] {
+      if ((Get-Date) -ge $end) { throw }
+      Start-Sleep -Milliseconds 25
+    } finally {
+      if ($sr) { try { $sr.Dispose() } catch { } }
+      if ($fs) { try { $fs.Dispose() } catch { } }
+    }
+  }
+}
+function Read-LinesShared([string]$path, [int]$tail = 0, [int]$timeoutMs = 1000) {
+  $end = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
+  $missEnd = (Get-Date).AddMilliseconds(30)
+  while ($true) {
+    $fs = $null; $sr = $null
+    try {
+      $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+      $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+      $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+      $list = New-Object System.Collections.Generic.List[string]
+      while ($true) {
+        $ln = $sr.ReadLine()
+        if ($null -eq $ln) { break }
+        $list.Add($ln)
+      }
+      if ($tail -gt 0 -and $list.Count -gt $tail) {
+        return @($list.GetRange($list.Count - $tail, $tail))
+      }
+      return @($list.ToArray())
+    } catch [IO.FileNotFoundException] {
+      if ((Get-Date) -ge $missEnd) { return @() }
+      Start-Sleep -Milliseconds 5
+    } catch [IO.DirectoryNotFoundException] {
+      if ((Get-Date) -ge $missEnd) { return @() }
+      Start-Sleep -Milliseconds 5
+    } catch [IO.IOException] {
+      if ((Get-Date) -ge $end) { return @() }
+      Start-Sleep -Milliseconds 25
+    } catch [System.UnauthorizedAccessException] {
+      if ((Get-Date) -ge $end) { return @() }
+      Start-Sleep -Milliseconds 25
+    } finally {
+      if ($sr) { try { $sr.Dispose() } catch { } }
+      if ($fs) { try { $fs.Dispose() } catch { } }
+    }
+  }
+}
+function Write-FileAtomic([string]$path, [string]$text) {
+  $parent = Split-Path -Parent $path
+  if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+  $tmp = $path + '.' + $PID + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+  $enc = New-Object Text.UTF8Encoding($false)
   try {
-    if (-not (Test-Path -LiteralPath $State)) { return }
-    $o = [ordered]@{ timestamp = (Get-Date).ToString('o'); type = $type; data = $data }
-    $line = ConvertTo-Json -InputObject $o -Compress -Depth 6
-    [IO.File]::AppendAllText($eventsFile, $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
-  } catch { }
+    $fs = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+      $bytes = $enc.GetBytes($text)
+      $fs.Write($bytes, 0, $bytes.Length)
+      try { $fs.Flush($true) } catch { $fs.Flush() }
+    } finally { $fs.Dispose() }
+    $end = (Get-Date).AddMilliseconds(3000)
+    while ($true) {
+      try {
+        if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, [NullString]::Value, $true) }
+        else { [IO.File]::Move($tmp, $path) }
+        return
+      } catch [IO.IOException] {
+        if ((Get-Date) -ge $end) { throw }
+        Start-Sleep -Milliseconds 50
+      } catch [System.UnauthorizedAccessException] {
+        if ((Get-Date) -ge $end) { throw }
+        Start-Sleep -Milliseconds 50
+      }
+    }
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+function Append-LineLocked([string]$path, [string]$line, [int]$timeoutMs = 3000) {
+  $lk = Lock-File ($path + '.lock') $timeoutMs
+  if (-not $lk) { throw ('lock timeout: ' + $path + '.lock') }
+  try {
+    $enc = New-Object Text.UTF8Encoding($false)
+    $end = (Get-Date).AddMilliseconds([Math]::Max(250, $timeoutMs))
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    while ($true) {
+      try { [IO.File]::AppendAllText($path, $line, $enc); return }
+      catch [IO.IOException] {
+        if ((Get-Date) -ge $end) { throw }
+        Start-Sleep -Milliseconds 25
+      } catch [System.UnauthorizedAccessException] {
+        if ((Get-Date) -ge $end) { throw }
+        Start-Sleep -Milliseconds 25
+      }
+    }
+  } finally { $lk.Dispose() }
+}
+function Write-Event([string]$type, $data) {
+  if (-not (Test-Path -LiteralPath $State)) { return }
+  $o = [ordered]@{ timestamp = (Get-Date).ToString('o'); type = $type; data = $data }
+  $line = ConvertTo-Json -InputObject $o -Compress -Depth 6
+  for ($i = 0; $i -lt 3; $i++) {
+    try { Append-LineLocked $eventsFile ($line + "`r`n") 1500; return }
+    catch {
+      if ($i -eq 2) { try { [Console]::Error.WriteLine('warn: event log append failed: ' + $_.Exception.Message) } catch { } }
+      else { Start-Sleep -Milliseconds 25 }
+    }
+  }
+}
+function Write-HistoryLine([string]$line) {
+  try { Append-LineLocked (Join-Path $poolDir 'rotation-history.jsonl') ($line + "`r`n") 3000 }
+  catch { Write-Event 'history-error' @{ error = $_.Exception.Message } }
 }
 function Read-Json([string]$path) {
-  if (-not (Test-Path -LiteralPath $path)) { return $null }
   try {
-    $raw = [IO.File]::ReadAllText($path)
-    if (-not $raw.Trim()) { return $null }
+    $raw = Read-FileText $path 1000
+    if ($null -eq $raw -or -not $raw.Trim()) { return $null }
     return ($raw | ConvertFrom-Json)
   } catch { return $null }
 }
 function Write-Json([string]$path, $obj) {
-  $parent = Split-Path -Parent $path
-  if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
   $json = ConvertTo-Json -InputObject $obj -Depth 10
-  $tmp = $path + '.tmp'
-  [IO.File]::WriteAllText($tmp, $json + "`r`n", (New-Object Text.UTF8Encoding($false)))
-  try { Move-Item -LiteralPath $tmp -Destination $path -Force }
-  catch { Copy-Item -LiteralPath $tmp -Destination $path -Force; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  Write-FileAtomic $path ($json + "`r`n")
 }
 # Effective pool config persisted by 'up'. An explicit parameter always wins; otherwise the
 # persisted values win over config.json defaults so status/rotate/down/verify/daemon keep the base.
@@ -264,6 +441,7 @@ function New-Slot([int]$n) {
     burned = @()
     rotations = 0
     lastCheck = ''
+    lastSelfRotateAt = ''
     owner = $null
     wgFile = ''
     wgCandidates = 0
@@ -275,7 +453,7 @@ function Get-Slot([int]$n) {
   $defaults = [ordered]@{
     slot = $n; port = (SlotPort $n); pid = 0; pidStart = [long]0; identity = ''; conf = '';
     ip = ''; colo = ''; warp = ''; health = 'down'; verifiedAt = ''; burned = @();
-    rotations = 0; lastCheck = ''; owner = $null; epIdx = 0; endpoint = '';
+    rotations = 0; lastCheck = ''; lastSelfRotateAt = ''; owner = $null; epIdx = 0; endpoint = '';
     wgFile = ''; wgCandidates = 0
   }
   foreach ($k in $defaults.Keys) {
@@ -300,12 +478,15 @@ function Save-Slot($s) {
   $s.lastCheck = (Get-Date).ToString('o')
   Write-Json (SlotJsonPath ([int]$s.slot)) $s
 }
+# Caller holds the slot lock (slot.json + claims/egress for this slot move together).
 function Refresh-ClaimIp([int]$n) {
   $slotPath = SlotJsonPath $n
   if (-not (Test-Path -LiteralPath $slotPath)) { return }
   $s = Read-Json $slotPath
   if ($null -eq $s) { return }
   $ip = [string]$s.ip
+  $colo = [string]$s.colo
+  if (-not (Test-Path -LiteralPath $claimsDir)) { return }
   foreach ($cf in @(Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
     $c = Read-Json $cf.FullName
     if ($null -eq $c -or -not $c.PSObject.Properties['slot']) { continue }
@@ -314,7 +495,7 @@ function Refresh-ClaimIp([int]$n) {
       $c.ip = $ip
       Write-Json $cf.FullName $c
       if ($c.PSObject.Properties['instance'] -and $c.instance) {
-        Write-Json (Instance-EgressPath ([string]$c.instance)) ([ordered]@{ slot = $n; port = [int]$c.port; proxy = [string]$c.proxy; ip = $ip; colo = [string]$s.colo })
+        Write-Json (Instance-EgressPath ([string]$c.instance)) ([ordered]@{ slot = $n; port = [int]$c.port; proxy = [string]$c.proxy; ip = $ip; colo = $colo })
       }
     } catch {
       Write-Event 'claim-ip-refresh-error' @{ slot = $n; file = $cf.Name; error = $_.Exception.Message }
@@ -519,11 +700,15 @@ function Import-FamilyHistory {
   $hist = Join-Path $poolDir 'rotation-history.jsonl'
   $all = [ordered]@{}
   if (Test-Path -LiteralPath $hist) {
-    foreach ($l in @(Get-Content -LiteralPath $hist -Encoding UTF8)) {
-      if (-not $l.Trim()) { continue }
+    foreach ($l in @(Read-LinesShared $hist)) {
+      if (-not $l -or -not $l.Trim()) { continue }
       try { $r = $l | ConvertFrom-Json } catch { continue }
       # A line with a reason other than quota/watcher (exit, stop, '' = daemon/manual) is not a limit.
-      if ($r.PSObject.Properties['reason'] -and @('quota', 'watcher') -notcontains ([string]$r.reason).ToLowerInvariant()) { continue }
+      # Legacy lines written before reason existed count as quota/watcher.
+      if ($r.PSObject.Properties['reason']) {
+        $rs = ([string]$r.reason).ToLowerInvariant()
+        if ($rs -and @('quota', 'watcher') -notcontains $rs) { continue }
+      }
       $lived = [int]$r.livedSec
       $fam = Get-Family ([string]$r.before)
       if (-not $fam -or $lived -lt 0) { continue }
@@ -581,18 +766,30 @@ function Add-FamilyOutcome([string]$ip, [string]$kind) {
   $lk = Lock-Pool 'families' 5000
   if (-not $lk) { return }
   try {
-    $wasBad = Test-FamilyBad $ip
     $all = Read-Families
+    $wasBad = [bool](Get-FamilyCounts $fam $all).burned
     $f = $null
     if ($all.ContainsKey($fam)) { $f = $all[$fam] }
     $q = @(); $g = @()
     if ($f) { $q = @($f.quick | Where-Object { $_ }); $g = @($f.good | Where-Object { $_ }) }
-    if ($kind -eq 'quick') { $q += (Get-Date).ToString('o') } else { $g += (Get-Date).ToString('o') }
+    # Keep only outcomes inside the TTL before applying the per-kind cap, so old entries never
+    # crowd out recent ones at the 50-line limit.
+    $ttl = [Math]::Max(1, [int]$BurnedTtlHours)
+    $now = Get-Date
+    $prune = {
+      param($arr)
+      return @($arr | Where-Object {
+        try { (($now - [DateTime]::Parse([string]$_)).TotalHours -lt $ttl) } catch { $false }
+      } | Select-Object -Last 50)
+    }
+    $q = & $prune $q
+    $g = & $prune $g
+    if ($kind -eq 'quick') { $q = @($q) + $now.ToString('o') } else { $g = @($g) + $now.ToString('o') }
     $all[$fam] = [ordered]@{ quick = @($q | Select-Object -Last 50); good = @($g | Select-Object -Last 50) }
     $out = [ordered]@{}
     foreach ($k in @($all.Keys | Sort-Object)) { $out[$k] = $all[$k] }
     Write-Json $familiesFile $out
-    if (-not $wasBad -and (Test-FamilyBad $ip)) { Write-Event 'family-burned' @{ family = $fam; ip = $ip } }
+    if (-not $wasBad -and [bool](Get-FamilyCounts $fam $all).burned) { Write-Event 'family-burned' @{ family = $fam; ip = $ip } }
   } finally { $lk.Dispose() }
 }
 # What counts as "the same exit": the full IP, or its /64 with WPOOL_DEDUPE_PREFIX=64.
@@ -612,21 +809,52 @@ function DedupeKey([string]$ip) {
 }
 # Per-slot cooldown for rotations the pool starts by itself (family dedupe, burned replacement):
 # when every family is burned or taken, a slot is retried every 10 min, not every HealthSec.
+# The timestamp is persisted in slot.json (lastSelfRotateAt), so a daemon reload or a second
+# process does not reset the cooldown, and is written only after the slot lock is held.
 $script:selfRotateAt = @{}
 function Test-SelfRotateDue([int]$n) {
-  if ($script:selfRotateAt.ContainsKey($n) -and ((Get-Date) - $script:selfRotateAt[$n]).TotalSeconds -lt 600) { return $false }
-  $script:selfRotateAt[$n] = Get-Date
+  $now = Get-Date
+  if ($script:selfRotateAt.ContainsKey($n) -and ($now - $script:selfRotateAt[$n]).TotalSeconds -lt 600) { return $false }
+  $s = Get-Slot $n
+  if ($s.PSObject.Properties['lastSelfRotateAt'] -and [string]$s.lastSelfRotateAt) {
+    try {
+      $dt = [DateTime]::Parse([string]$s.lastSelfRotateAt)
+      $age = ($now - $dt).TotalSeconds
+      if ($age -ge -5 -and $age -lt 600) { $script:selfRotateAt[$n] = $dt; return $false }
+    } catch { }
+  }
   return $true
+}
+# Caller holds the slot lock.
+function Set-SelfRotateDue([int]$n) {
+  $now = Get-Date
+  $script:selfRotateAt[$n] = $now
+  $s = Get-Slot $n
+  $val = $now.ToString('o')
+  if ($s.PSObject.Properties['lastSelfRotateAt']) { $s.lastSelfRotateAt = $val }
+  else { $s | Add-Member -NotePropertyName lastSelfRotateAt -NotePropertyValue $val }
+  Save-Slot $s
 }
 function Update-Uniqueness($slots) {
   $seen = @{}
-  foreach ($s in @($slots | Sort-Object slot)) {
-    if ($s.health -eq 'up' -and $s.ip) {
-      $key = UniqKey ([string]$s.ip)
-      if ($seen.ContainsKey($key)) { $s.health = 'degraded'; Save-Slot $s }
-      else { $seen[$key] = [int]$s.slot }
-    }
+  $dups = $false
+  foreach ($s0 in @($slots | Sort-Object slot)) {
+    $n = [int]$s0.slot
+    $lk = Lock-Slot $n 5000
+    if (-not $lk) { continue }
+    try {
+      $s = Get-Slot $n
+      if ($s.health -eq 'up' -and $s.ip) {
+        $key = UniqKey ([string]$s.ip)
+        if ($seen.ContainsKey($key)) {
+          $dups = $true
+          if ($s.health -ne 'degraded') { $s.health = 'degraded'; Save-Slot $s }
+          $s0.health = 'degraded'
+        } else { $seen[$key] = $n }
+      }
+    } finally { $lk.Dispose() }
   }
+  $script:uniquenessDuplicates = $dups
 }
 # v1.12: a slot the daemon verified within HealthSec is trusted by 'status' and by the claim, instead
 # of being probed again.
@@ -690,7 +918,12 @@ function Write-PoolStatus($slots) {
   $exOn = $false; $exAvail = 0; $exNext = ''
   try {
     $exS = Test-PoolExhausted
-    if ($exS) { $exOn = [bool]$exS.exhausted; $exAvail = [int]$exS.available; $exNext = [string]$exS.nextFreeAt }
+    if ($exS) {
+      $exOn = [bool]$exS.exhausted
+      if ($exS.PSObject.Properties['available64']) { $exAvail = [int]$exS.available64 }
+      elseif ($exS.PSObject.Properties['available']) { $exAvail = [int]$exS.available }
+      $exNext = [string]$exS.nextFreeAt
+    }
   } catch { }
   $o = [ordered]@{
     generatedAt = (Get-Date).ToString('o'); state = $State; portBase = $PortBase;
@@ -719,29 +952,11 @@ function Show-Table($slots) {
   $rows | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
 }
 function Lock-Slot([int]$n, [int]$timeoutMs) {
-  $path = Join-Path $poolDir ((SlotName $n) + '.lock')
-  $end = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
-  while ($true) {
-    try {
-      return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    } catch [IO.IOException] {
-      if ((Get-Date) -ge $end) { return $null }
-      Start-Sleep -Milliseconds 100
-    } catch { return $null }
-  }
+  return (Lock-File (Join-Path $poolDir ((SlotName $n) + '.lock')) $timeoutMs)
 }
 
 function Lock-Pool([string]$name, [int]$timeoutMs) {
-  $path = Join-Path $poolDir ($name + '.lock')
-  $end = (Get-Date).AddMilliseconds([Math]::Max(0, $timeoutMs))
-  while ($true) {
-    try {
-      return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    } catch [IO.IOException] {
-      if ((Get-Date) -ge $end) { return $null }
-      Start-Sleep -Milliseconds 250
-    } catch { return $null }
-  }
+  return (Lock-File (Join-Path $poolDir ($name + '.lock')) $timeoutMs)
 }
 # Claim owner = a long-lived process identified by pid + start ticks (never a recycled pid).
 function Get-OwnerIdentity([int]$ownerPid) {
@@ -960,22 +1175,28 @@ function Write-RunConf([int]$n, [switch]$NextEndpoint) {
   $dir = SlotDir $n
   $prof = Join-Path $dir 'profile.conf'
   if (-not (Test-Path -LiteralPath $prof)) { throw ('profile.conf missing for slot ' + $n) }
-  $txt = [IO.File]::ReadAllText($prof)
-  $s = Get-Slot $n
-  $port = [int]$s.port
-  if (-not (Test-SlotPortInRange $port)) { $port = SlotPort $n }
-  $idx = 0
-  try { $idx = [int]$s.epIdx } catch { $idx = 0 }
-  if ($NextEndpoint) { $idx++ }
-  $idx = (($idx % $PeerEndpoints.Count) + $PeerEndpoints.Count) % $PeerEndpoints.Count
-  $script:PeerEndpoint = $PeerEndpoints[$idx]
-  $s.epIdx = $idx
-  $s.endpoint = $script:PeerEndpoint
-  Save-Slot $s
-  $norm = Convert-ProfileText $txt $port
-  $run = Join-Path $dir 'run.conf'
-  [IO.File]::WriteAllText($run, $norm, (New-Object Text.UTF8Encoding($false)))
-  return $run
+  $lk = Lock-Slot $n 5000
+  if (-not $lk) { throw ('slot ' + $n + ' is locked; run.conf not written') }
+  try {
+    $txt = Read-FileText $prof 3000
+    $s = Get-Slot $n
+    $port = [int]$s.port
+    if (-not (Test-SlotPortInRange $port)) { $port = SlotPort $n }
+    $idx = 0
+    try { $idx = [int]$s.epIdx } catch { $idx = 0 }
+    if ($NextEndpoint) { $idx++ }
+    $idx = (($idx % $PeerEndpoints.Count) + $PeerEndpoints.Count) % $PeerEndpoints.Count
+    $endpoint = $PeerEndpoints[$idx]
+    # Normalize first: a bad profile must not move epIdx/endpoint in slot.json.
+    $script:PeerEndpoint = $endpoint
+    $norm = Convert-ProfileText $txt $port
+    $s.epIdx = $idx
+    $s.endpoint = $endpoint
+    Save-Slot $s
+    $run = Join-Path $dir 'run.conf'
+    Write-FileAtomic $run $norm
+    return $run
+  } finally { $lk.Dispose() }
 }
 function Get-WgCandidates([int]$n) {
   if (-not $WgDir) { return @() }
@@ -1022,7 +1243,7 @@ function Get-WgDuplicate([int]$n) {
   }
   return $null
 }
-function Use-Manual([int]$n) {
+function Use-ManualLocked([int]$n) {
   if (-not $WgDir) { return $false }
   $cands = @(Get-WgCandidates $n)
   if ($cands.Count -eq 0) { return $false }
@@ -1044,11 +1265,19 @@ function Use-Manual([int]$n) {
   if (-not (Test-Path -LiteralPath $src)) { return $false }
   $dir = SlotDir $n
   if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-  Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'profile.conf') -Force
+  $txt = Read-FileText $src 2000
+  Write-FileAtomic (Join-Path $dir 'profile.conf') $txt
   $s.wgFile = $pick
   $s.wgCandidates = [int]$cands.Count
+  $s.identity = 'manual'
   Save-Slot $s
   return $true
+}
+function Use-Manual([int]$n) {
+  if (-not $WgDir) { return $false }
+  $lk = Lock-Slot $n 10000
+  if (-not $lk) { return $false }
+  try { return (Use-ManualLocked $n) } finally { $lk.Dispose() }
 }
 # v1.12: a pool of 24 that boots at once registered 24 devices back to back. Cloudflare starts
 # answering 429 and the slot fails without a profile. Registrations are paced: at most
@@ -1080,7 +1309,8 @@ function Wait-RegisterBudget {
     try {
       $now = Get-Date
       $stamps = @()
-      if (Test-Path -LiteralPath $file) { $stamps = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue | Where-Object { $_ }) }
+      $raw = Read-FileText $file 1000
+      if ($raw) { $stamps = @($raw -split "`r?`n" | Where-Object { $_.Trim() }) }
       $wait = Get-RegisterWait $stamps $perMin $now
       if ($wait -le 0) {
         $recent = @()
@@ -1091,7 +1321,7 @@ function Wait-RegisterBudget {
         }
         $out = @($recent | Sort-Object | ForEach-Object { $_.ToString('o') })
         $out += $now.ToString('o')
-        Set-Content -LiteralPath $file -Value $out -Encoding ASCII
+        Write-FileAtomic $file (($out -join "`r`n") + "`r`n")
         return $true
       }
     } finally { $lk.Dispose() }
@@ -1183,87 +1413,122 @@ namespace OpenInfinite {
 }
 function Start-SlotProcess([int]$n) {
   $bins = Ensure-Bins
-  $dir = SlotDir $n
-  $run = Join-Path $dir 'run.conf'
-  if (-not (Test-Path -LiteralPath $run)) { throw ('run.conf missing for slot ' + $n) }
-  # Plan, up step 3: the port is pinned to the slot. A port already taken fails the slot instead of
-  # starting a second wireproxy that cannot bind (and whose trace would measure someone else's proxy).
-  $s0 = Get-Slot $n
-  $port0 = [int]$s0.port
-  if (-not (Test-SlotPortInRange $port0)) { $port0 = SlotPort $n }
-  if (Test-Port $port0) {
-    if (Test-SlotProcess $s0) { throw ('slot ' + $n + ' already has a running wireproxy on port ' + $port0) }
-    throw ('port ' + $port0 + ' is in use by another program; slot ' + $n + ' not started')
-  }
-  # v1.0 used Start-Process -Redirect*, which inherits every handle of this PowerShell and its
-  # console. A caller reading this script through a pipe (the dispatcher's '2>&1 | Out-Null')
-  # then waited until the wireproxy exited -- i.e. forever -- and closing the launcher window that
-  # booted the pool killed the slots on its console. -s keeps wireproxy silent, so no log is lost.
-  foreach ($old in @('out.log', 'err.log')) { Remove-Item -LiteralPath (Join-Path $dir $old) -Force -ErrorAction SilentlyContinue }
-  $newPid = 0
   Ensure-Detached
-  try { $newPid = [OpenInfinite.Detached]::Start($bins.wireproxy, ('-s -c "' + $run + '"'), $dir) }
-  catch { throw ('wireproxy did not start for slot ' + $n + ': ' + $_.Exception.Message) }
-  $p = $null
-  try { $p = Get-Process -Id $newPid -ErrorAction Stop } catch { }
-  if (-not $p) { throw ('wireproxy exited at once for slot ' + $n) }
-  $ticks = [long]0
-  try { $ticks = $p.StartTime.Ticks } catch { }
-  $s = Get-Slot $n
-  if (-not (Test-SlotPortInRange ([int]$s.port))) { $s.port = SlotPort $n }
-  $s.pid = [int]$p.Id
-  $s.pidStart = [long]$ticks
-  $s.conf = $run
-  Save-Slot $s
-  return $s
+  $dir = SlotDir $n
+  $lk = Lock-Slot $n 15000
+  if (-not $lk) { throw ('slot ' + $n + ' lock timeout while starting') }
+  try {
+    $run = Join-Path $dir 'run.conf'
+    if (-not (Test-Path -LiteralPath $run)) { throw ('run.conf missing for slot ' + $n) }
+    # Plan, up step 3: the port is pinned to the slot. A port already taken fails the slot instead of
+    # starting a second wireproxy that cannot bind (and whose trace would measure someone else's proxy).
+    $s0 = Get-Slot $n
+    $port0 = [int]$s0.port
+    if (-not (Test-SlotPortInRange $port0)) { $port0 = SlotPort $n }
+    if (Test-Port $port0) {
+      if (Test-SlotProcess $s0) { throw ('slot ' + $n + ' already has a running wireproxy on port ' + $port0) }
+      throw ('port ' + $port0 + ' is in use by another program; slot ' + $n + ' not started')
+    }
+    # v1.0 used Start-Process -Redirect*, which inherits every handle of this PowerShell and its
+    # console. A caller reading this script through a pipe (the dispatcher's '2>&1 | Out-Null')
+    # then waited until the wireproxy exited -- i.e. forever -- and closing the launcher window that
+    # booted the pool killed the slots on its console. -s keeps wireproxy silent, so no log is lost.
+    foreach ($old in @('out.log', 'err.log')) { Remove-Item -LiteralPath (Join-Path $dir $old) -Force -ErrorAction SilentlyContinue }
+    $newPid = 0
+    try { $newPid = [OpenInfinite.Detached]::Start($bins.wireproxy, ('-s -c "' + $run + '"'), $dir) }
+    catch { throw ('wireproxy did not start for slot ' + $n + ': ' + $_.Exception.Message) }
+    $p = $null
+    try { $p = Get-Process -Id $newPid -ErrorAction Stop } catch { }
+    if (-not $p) { throw ('wireproxy exited at once for slot ' + $n) }
+    $ticks = [long]0
+    try { $ticks = $p.StartTime.Ticks } catch { }
+    $s = Get-Slot $n
+    if (-not (Test-SlotPortInRange ([int]$s.port))) { $s.port = SlotPort $n }
+    $s.pid = [int]$p.Id
+    $s.pidStart = [long]$ticks
+    $s.conf = $run
+    Save-Slot $s
+    return $s
+  } finally { $lk.Dispose() }
 }
 function Stop-SlotProcess([int]$n) {
-  $s = Get-Slot $n
-  # Only processes registered by this slot (pid + start ticks) or whose command line
-  # references this slot's run.conf may be stopped. A hung handshake is covered too.
-  $procs = @(Get-SlotProcesses $s)
-  foreach ($p in $procs) {
-    try { Stop-Process -Id ([int]$p.Id) -Force -ErrorAction Stop }
-    catch { Write-Event 'stop-error' @{ slot = $n; pid = [int]$p.Id; error = $_.Exception.Message } }
-  }
-  $alive = @()
-  foreach ($p in $procs) {
-    $exited = $false
-    $end = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $end) {
-      try { if ($p.HasExited) { $exited = $true; break } } catch { $exited = $true; break }
-      Start-Sleep -Milliseconds 100
+  $lk = Lock-Slot $n 15000
+  if (-not $lk) { return (Get-Slot $n) }
+  try {
+    $s = Get-Slot $n
+    # Only processes registered by this slot (pid + start ticks) or whose command line
+    # references this slot's run.conf may be stopped. A hung handshake is covered too.
+    $procs = @(Get-SlotProcesses $s)
+    foreach ($p in $procs) {
+      try { Stop-Process -Id ([int]$p.Id) -Force -ErrorAction Stop }
+      catch { Write-Event 'stop-error' @{ slot = $n; pid = [int]$p.Id; error = $_.Exception.Message } }
     }
-    if (-not $exited) { $alive += [int]$p.Id }
-  }
-  $s = Get-Slot $n
-  if ($alive.Count -eq 0) {
-    # Clear pid/pidStart only after every targeted process is confirmed gone. A failed
-    # Stop-Process must not leave a live wireproxy orphaned from its slot record.
-    $s.pid = 0
-    $s.pidStart = [long]0
-    $s.health = 'down'
-  } else {
-    # Keep the recorded identity so a later sweep can retry the stop.
-    Write-Event 'stop-error' @{ slot = $n; pids = ($alive -join ','); error = 'processes still alive after stop' }
-  }
-  Save-Slot $s
-  $end = (Get-Date).AddSeconds(2)
-  while ((Get-Date) -lt $end -and (Test-Port ([int]$s.port))) { Start-Sleep -Milliseconds 100 }
-  return $s
+    $alive = @()
+    foreach ($p in $procs) {
+      $exited = $false
+      $end = (Get-Date).AddSeconds(5)
+      while ((Get-Date) -lt $end) {
+        try { if ($p.HasExited) { $exited = $true; break } } catch { $exited = $true; break }
+        Start-Sleep -Milliseconds 100
+      }
+      if (-not $exited) { $alive += [int]$p.Id }
+    }
+    $s = Get-Slot $n
+    if ($alive.Count -eq 0) {
+      # Clear pid/pidStart only after every targeted process is confirmed gone. A failed
+      # Stop-Process must not leave a live wireproxy orphaned from its slot record.
+      $s.pid = 0
+      $s.pidStart = [long]0
+      $s.health = 'down'
+    } else {
+      # Keep the recorded identity so a later sweep can retry the stop.
+      Write-Event 'stop-error' @{ slot = $n; pids = ($alive -join ','); error = 'processes still alive after stop' }
+    }
+    Save-Slot $s
+    $end = (Get-Date).AddSeconds(2)
+    while ((Get-Date) -lt $end -and (Test-Port ([int]$s.port))) { Start-Sleep -Milliseconds 100 }
+    return $s
+  } finally { $lk.Dispose() }
 }
 function Get-BurnedIps($s) {
+  $seen = @{}
   $ips = @()
+  if (-not $s) { return $ips }
   foreach ($b in @($s.burned)) {
-    if (-not $b -or -not $b.ip) { continue }
+    if (-not $b) { continue }
+    $bip = [string](Get-CalField $b 'ip')
+    if (-not $bip) { continue }
     # v1.14: each entry carries its own until (quota = WPOOL_QUOTA_TTL_HOURS, the rest =
     # WPOOL_BURNED_TTL_HOURS). Entries written before the reason field existed have no reason:
     # they are read as 'dead' and keep the long until they were saved with.
+    $bu = [string](Get-CalField $b 'until')
     $expired = $false
-    if ($b.until) { try { if ([DateTime]::Parse([string]$b.until) -lt (Get-Date)) { $expired = $true } } catch { } }
-    if (-not $expired) { $ips += [string]$b.ip }
+    if ($bu) { try { if ([DateTime]::Parse($bu) -lt (Get-Date)) { $expired = $true } } catch { } }
+    if ($expired) { continue }
+    $k = UniqKey $bip
+    if ($seen.ContainsKey($k)) { continue }
+    $seen[$k] = $true
+    $ips += $bip
   }
   return $ips
+}
+# One rule for "this exit is already burned for this slot": exact IP or the same /64 key
+# (UniqKey follows WPOOL_DEDUPE_PREFIX; 64 is the default).
+function Test-IpBurnedInSlot($s, [string]$ip) {
+  if (-not $s -or -not $ip) { return $false }
+  $key = UniqKey $ip
+  $now = Get-Date
+  foreach ($b in @($s.burned)) {
+    if (-not $b) { continue }
+    $bip = [string](Get-CalField $b 'ip')
+    if (-not $bip) { continue }
+    $bu = [string](Get-CalField $b 'until')
+    if ($bu) { try { if ([DateTime]::Parse($bu) -lt $now) { continue } } catch { } }
+    if ($bip -eq $ip) { return $true }
+    if ((UniqKey $bip) -eq $key) { return $true }
+    if ($DedupePrefix -eq 64 -and $key -like '*::/64' -and (Test-SamePrefix64 $bip $ip)) { return $true }
+  }
+  return $false
 }
 # ---- v1.14 quota calendar ---------------------------------------------------------------------
 # Measures from rotation-history.jsonl how long the free quota took to reset after a hit:
@@ -1285,7 +1550,7 @@ function Get-CalField($obj, [string]$name) {
 function Get-HistoryLineCount {
   $hist = Join-Path $poolDir 'rotation-history.jsonl'
   if (-not (Test-Path -LiteralPath $hist)) { return 0 }
-  try { return @([IO.File]::ReadAllLines($hist) | Where-Object { $_ -and $_.Trim() }).Count } catch { return 0 }
+  try { return @(Read-LinesShared $hist 0 2000 | Where-Object { $_ -and $_.Trim() }).Count } catch { return 0 }
 }
 function Get-SortedP10($sorted) {
   $arr = @($sorted)
@@ -1313,7 +1578,7 @@ function Update-QuotaCalendar([int]$MinGlobalSamples = 8) {
   $rows = @()
   $historyLines = 0
   if (Test-Path -LiteralPath $hist) {
-    try { $raw = @([IO.File]::ReadAllLines($hist) | Where-Object { $_ -and $_.Trim() }) } catch { $raw = @() }
+    try { $raw = @(Read-LinesShared $hist 0 3000 | Where-Object { $_ -and $_.Trim() }) } catch { $raw = @() }
     $historyLines = $raw.Count
     foreach ($ln in $raw) { try { $r = $ln | ConvertFrom-Json } catch { continue }; if ($r) { $rows += $r } }
   }
@@ -1452,11 +1717,11 @@ function Get-QuotaTtlHours {
   } catch { }
   return [int]$QuotaTtlHours
 }
-# ---- v1.15 pool exhaustion -------------------------------------------------------------------
-# available = distinct up /64s that are not in any slot's live burned[] (same IP or same /64) and
-# not in a burned family. nextFreeAt = earliest live quota until across every slot's burned[].
-# exhausted = no available /64 and there is no live quota entry, or its reset is further than
-# WPOOL_EXHAUST_HORIZON_MIN minutes from now. why: 'all-burned', 'next-too-far' or ''.
+# ---- v1.15/v1.16 pool diagnostics -----------------------------------------------------------
+# Diagnostic only: available = distinct up /64s that are not in any slot's live burned[] (same
+# IP or same /64) and not in a burned family. nextFreeAt = earliest live quota until across
+# every slot's burned[]. exhausted is always false here: the pool never concludes exhaustion
+# from cumulative burned history; Test-RotateDry is the empirical rotation gate.
 function Test-PoolExhausted {
   $slots = @(Get-AllSlots)
   $now = (Get-Date).ToUniversalTime()
@@ -1498,26 +1763,15 @@ function Test-PoolExhausted {
   }
   $nextFreeAt = ''
   if ($null -ne $nextDt) { $nextFreeAt = $nextDt.ToString('o') }
-  $exhausted = $false
-  $why = ''
-  if ($available -eq 0) {
-    if ($null -eq $nextDt) {
-      $exhausted = $true
-      $why = 'all-burned'
-    } elseif ($nextDt -gt $now.AddMinutes($ExhaustHorizonMin)) {
-      $exhausted = $true
-      $why = 'next-too-far'
-    }
-  }
-  return @{ exhausted = [bool]$exhausted; available = [int]$available; nextFreeAt = [string]$nextFreeAt; why = [string]$why }
+  return @{ exhausted = $false; available64 = [int]$available; nextFreeAt = [string]$nextFreeAt; why = '' }
 }
-# ---- v1.15 empirical rotation gate -------------------------------------------------------------
-# Test-PoolExhausted counts every /64 already used (TTL 72 h) as burned, so on a pool that rotated
-# for a while it says exhausted on every call; a pre-rotation gate built on it stopped the rotation
-# forever. This one asks what the last rotations actually got: when the last MinTries quota/watcher
-# entries inside WindowMin minutes all came back without a fresh /64 (failed, same /64 or a burned
-# family), the pool has nowhere new to go. One fresh /64 in that set clears it, so a rotation is
-# always tried once more before the pool calls itself dry.
+# ---- v1.15/v1.16 empirical rotation gate -----------------------------------------------------
+# Reads rotation-history.jsonl (shared read, whole file) inside the window. Only quota/watcher
+# attempts count; legacy lines without 'reason' and empty reason count as quota/watcher, other
+# reasons and malformed lines are ignored. A line is fresh only when ok=true, before and after
+# are valid IPv6 /64s that differ, declared prefixes (when present) match, the after family is
+# not burned and the after IP is not in the target slot's live burned[] (swap lines target the
+# 'swap' slot). Tie: with fewer than MinTries lines in the window the gate is not dry.
 function Test-RotateDry {
   param([int]$WindowMin = 0, [int]$MinTries = 0)
   $w = $WindowMin
@@ -1526,41 +1780,61 @@ function Test-RotateDry {
   if ($mt -le 0) { $mt = [int]$RotateDryTries }
   $hist = Join-Path $poolDir 'rotation-history.jsonl'
   $lines = @()
-  try {
-    if (Test-Path -LiteralPath $hist) { $lines = @([IO.File]::ReadAllLines($hist)) }
-  } catch { $lines = @() }
+  try { $lines = @(Read-LinesShared $hist 0 2000) } catch { $lines = @() }
   $now = (Get-Date).ToUniversalTime()
   $from = $now.AddMinutes(-1 * $w)
   $kept = @()
-  foreach ($ln in @($lines | Select-Object -Last 200)) {
+  foreach ($ln in $lines) {
     if (-not $ln -or -not $ln.Trim()) { continue }
     $e = $null
     try { $e = $ln | ConvertFrom-Json } catch { $e = $null }
     if (-not $e) { continue }
+    if (-not $e.PSObject.Properties['at']) { continue }
     $rs = ''
     if ($e.PSObject.Properties['reason']) { $rs = [string]$e.reason }
-    if ($rs -ine 'quota' -and $rs -ine 'watcher') { continue }
-    $atRaw = ''
-    if ($e.PSObject.Properties['at']) { $atRaw = [string]$e.at }
-    if (-not $atRaw) { continue }
+    if ($rs -and $rs -ine 'quota' -and $rs -ine 'watcher') { continue }
     $dt = $null
-    try { $dt = ([DateTime]::Parse($atRaw)).ToUniversalTime() } catch { $dt = $null }
+    try { $dt = ([DateTime]::Parse([string]$e.at)).ToUniversalTime() } catch { $dt = $null }
     if ($null -eq $dt -or $dt -lt $from -or $dt -gt $now) { continue }
     $kept += ,$e
   }
+  $slotCache = @{}
   $fresh = 0
   $lastN = @()
   if ($kept.Count -gt 0) { $lastN = @($kept | Select-Object -Last $mt) }
   foreach ($e in $lastN) {
+    if (-not $e.PSObject.Properties['ok']) { continue }
     $okv = $false
-    if ($e.PSObject.Properties['ok']) { $okv = [bool]$e.ok }
-    $after = ''
-    if ($e.PSObject.Properties['after']) { $after = [string]$e.after }
+    try { $okv = [bool]$e.ok } catch { $okv = $false }
+    if (-not $okv) { continue }
     $before = ''
+    $after = ''
     if ($e.PSObject.Properties['before']) { $before = [string]$e.before }
-    if (-not $okv -or -not $after) { continue }
-    if ($before -and (Test-SamePrefix64 $after $before)) { continue }
+    if ($e.PSObject.Properties['after']) { $after = [string]$e.after }
+    if (-not $before -or -not $after) { continue }
+    $bp = Get-Prefix64 $before
+    $ap = Get-Prefix64 $after
+    if (-not $bp -or -not $ap) { continue }
+    if ($e.PSObject.Properties['beforePrefix'] -and [string]$e.beforePrefix -and ([string]$e.beforePrefix -ne $bp)) { continue }
+    if ($e.PSObject.Properties['afterPrefix'] -and [string]$e.afterPrefix -and ([string]$e.afterPrefix -ne $ap)) { continue }
+    if ($ap -eq $bp) { continue }
     if (Test-FamilyBad $after) { continue }
+    $targetSlot = 0
+    if ($e.PSObject.Properties['swap'] -and [string]$e.swap) {
+      try { $targetSlot = [int]$e.swap } catch { $targetSlot = 0 }
+    }
+    if ($targetSlot -le 0 -and $e.PSObject.Properties['slot']) {
+      try { $targetSlot = [int]$e.slot } catch { $targetSlot = 0 }
+    }
+    if ($targetSlot -gt 0) {
+      $ts = $null
+      if ($slotCache.ContainsKey($targetSlot)) { $ts = $slotCache[$targetSlot] }
+      else {
+        $ts = Get-Slot $targetSlot
+        $slotCache[$targetSlot] = $ts
+      }
+      if ($ts -and (Test-IpBurnedInSlot $ts $after)) { continue }
+    }
     $fresh++
   }
   $dry = [bool]($kept.Count -ge $mt -and $fresh -eq 0)
@@ -1598,43 +1872,59 @@ function Wait-SlotHealthy([int]$n, [int]$seconds, [string[]]$avoid = @(), [switc
   return @{ ok = $false; reason = 'no trace'; trace = $null }
 }
 function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
-  $s = Get-Slot $n
-  if (-not (Test-SlotPortInRange ([int]$s.port))) { $s.port = SlotPort $n }
-  # One wireproxy per slot: any process still serving this slot is stopped first, so a restart,
-  # a reconnect or a new identity never races a second wireproxy for the same port.
-  if (Test-SlotProcess $s) { Stop-SlotProcess $n | Out-Null; $s = Get-Slot $n }
+  $identity = ''
   $avoid = @()
-  if ($PrevIp) { $avoid += $PrevIp }
-  if ($AvoidBurned) { $avoid += @(Get-BurnedIps $s) }
+  $started = $null
+  # The slot files, identity and process start happen under the slot lock; the health wait
+  # (network probes) runs without it and the result is revalidated under the lock before saving.
+  $lk = Lock-Slot $n 30000
+  if (-not $lk) { return @{ ok = $false; reason = 'slot lock timeout'; slot = $n; ip = '' } }
   try {
-    $identity = Ensure-Identity $n -NewIdentity:$NewIdentity
-    $run = Write-RunConf $n -NextEndpoint:$NextEndpoint
     $s = Get-Slot $n
-    $s.identity = $identity
-    $s.conf = $run
-    Save-Slot $s
-    $s = Start-SlotProcess $n
-  } catch {
-    Write-Event 'slot-error' @{ slot = $n; error = $_.Exception.Message }
-    return @{ ok = $false; reason = $_.Exception.Message; slot = $n; ip = '' }
-  }
+    if (-not (Test-SlotPortInRange ([int]$s.port))) { $s.port = SlotPort $n }
+    # One wireproxy per slot: any process still serving this slot is stopped first, so a restart,
+    # a reconnect or a new identity never races a second wireproxy for the same port.
+    if (Test-SlotProcess $s) { Stop-SlotProcess $n | Out-Null; $s = Get-Slot $n }
+    if ($PrevIp) { $avoid += $PrevIp }
+    if ($AvoidBurned) { $avoid += @(Get-BurnedIps $s) }
+    try {
+      $identity = Ensure-Identity $n -NewIdentity:$NewIdentity
+      $run = Write-RunConf $n -NextEndpoint:$NextEndpoint
+      $s = Get-Slot $n
+      $s.identity = $identity
+      $s.conf = $run
+      Save-Slot $s
+      $started = Start-SlotProcess $n
+    } catch {
+      Write-Event 'slot-error' @{ slot = $n; error = $_.Exception.Message }
+      return @{ ok = $false; reason = $_.Exception.Message; slot = $n; ip = '' }
+    }
+  } finally { $lk.Dispose() }
   $m = Wait-SlotHealthy $n $WaitSec $avoid -AvoidBadFamily:$AvoidBadFamily -AvoidFamilies $AvoidFamilies
   if (-not $m.ok) {
     Stop-SlotProcess $n | Out-Null
     return @{ ok = $false; reason = $m.reason; slot = $n; ip = '' }
   }
-  $s = Get-Slot $n
-  $s.ip = [string]$m.trace.ip
-  $s.colo = [string]$m.trace.colo
-  $s.warp = [string]$m.trace.warp
-  $s.health = 'up'
-  $s.verifiedAt = (Get-Date).ToString('o')
-  Save-Slot $s
-  Write-Event 'slot-up' @{ slot = $n; port = [int]$s.port; ip = $s.ip; colo = $s.colo; identity = $identity }
-  return @{ ok = $true; reason = ''; slot = $n; ip = $s.ip; port = [int]$s.port; trace = $m.trace }
+  $newIp = [string]$m.trace.ip
+  $lk = Lock-Slot $n 5000
+  if (-not $lk) { return @{ ok = $false; reason = 'slot lock timeout after start'; slot = $n; ip = '' } }
+  try {
+    $cur = Get-Slot $n
+    if ($started -and ([int]$cur.pid -ne [int]$started.pid -or [long]$cur.pidStart -ne [long]$started.pidStart)) {
+      return @{ ok = $false; reason = 'slot changed during start'; slot = $n; ip = '' }
+    }
+    $cur.ip = $newIp
+    $cur.colo = [string]$m.trace.colo
+    $cur.warp = [string]$m.trace.warp
+    $cur.health = 'up'
+    $cur.verifiedAt = (Get-Date).ToString('o')
+    Save-Slot $cur
+    Write-Event 'slot-up' @{ slot = $n; port = [int]$cur.port; ip = $cur.ip; colo = $cur.colo; identity = $identity }
+    return @{ ok = $true; reason = ''; slot = $n; ip = $cur.ip; port = [int]$cur.port; trace = $m.trace }
+  } finally { $lk.Dispose() }
 }
 function Add-Burned($s, [string]$ip, [string]$reason = 'dead') {
-  if (-not $ip) { return }
+  if (-not $s -or -not $ip) { return }
   if (@('quota', 'dead', 'used', 'swap') -notcontains $reason) { $reason = 'dead' }
   $hours = $BurnedTtlHours
   if ($hours -le 0) { $hours = 24 }
@@ -1649,36 +1939,48 @@ function Add-Burned($s, [string]$ip, [string]$reason = 'dead') {
   $nowB = Get-Date
   $untilDt = $nowB.AddHours($hours)
   $until = $untilDt.ToString('o')
-  $arr = @()
+  # One entry per UniqKey: expired entries are dropped, duplicates collapse to the earliest
+  # until, and an existing entry keeps its until unless the new one is earlier (a quota hit
+  # shortens the TTL; a later until never extends what was already recorded).
+  $key = UniqKey $ip
+  $out = @()
+  $idx = @{}
   foreach ($b in @($s.burned)) {
-    if (-not $b -or -not $b.ip) { continue }
+    if (-not $b) { continue }
+    $bip = [string](Get-CalField $b 'ip')
+    if (-not $bip) { continue }
+    $bu = [string](Get-CalField $b 'until')
     $expired = $false
-    if ($b.until) { try { if ([DateTime]::Parse([string]$b.until) -lt $nowB) { $expired = $true } } catch { } }
-    if (-not $expired) { $arr += $b }
-  }
-  # v1.14: an existing entry is kept unless the new until is earlier (a quota hit shortens the
-  # TTL); a later until never extends what was already recorded.
-  $found = $false
-  for ($i = 0; $i -lt $arr.Count; $i++) {
-    if ([string]$arr[$i].ip -ne $ip) { continue }
-    $found = $true
-    $oldUntil = $null
-    try { if ($arr[$i].until) { $oldUntil = [DateTime]::Parse([string]$arr[$i].until) } } catch { }
-    if ($null -eq $oldUntil -or $untilDt -lt $oldUntil) {
-      if ($arr[$i] -is [System.Collections.IDictionary]) {
-        $arr[$i]['until'] = $until
-        $arr[$i]['reason'] = $reason
-      } else {
-        if ($arr[$i].PSObject.Properties['until']) { $arr[$i].until = $until } else { $arr[$i] | Add-Member -NotePropertyName until -NotePropertyValue $until }
-        if ($arr[$i].PSObject.Properties['reason']) { $arr[$i].reason = $reason } else { $arr[$i] | Add-Member -NotePropertyName reason -NotePropertyValue $reason }
-      }
+    if ($bu) { try { if ([DateTime]::Parse($bu) -lt $nowB) { $expired = $true } } catch { } }
+    if ($expired) { continue }
+    $br = [string](Get-CalField $b 'reason')
+    if (-not $br) { $br = 'dead' }
+    $bat = [string](Get-CalField $b 'at')
+    $entry = [ordered]@{ ip = $bip; at = $bat; until = $bu; reason = $br }
+    $bk = UniqKey $bip
+    if ($idx.ContainsKey($bk)) {
+      $old = $out[[int]$idx[$bk]]
+      $oldU = $null; $newU = $null
+      try { if ($old.until) { $oldU = [DateTime]::Parse([string]$old.until) } } catch { }
+      try { if ($bu) { $newU = [DateTime]::Parse($bu) } } catch { }
+      if ($null -ne $newU -and ($null -eq $oldU -or $newU -lt $oldU)) { $out[[int]$idx[$bk]] = $entry }
+      continue
     }
-    break
+    $idx[$bk] = $out.Count
+    $out += $entry
   }
-  if (-not $found) {
-    $arr += [ordered]@{ ip = $ip; at = $nowB.ToString('o'); until = $until; reason = $reason }
+  if ($idx.ContainsKey($key)) {
+    $i = [int]$idx[$key]
+    $oldU = $null
+    try { if ($out[$i].until) { $oldU = [DateTime]::Parse([string]$out[$i].until) } } catch { }
+    if ($null -eq $oldU -or $untilDt -lt $oldU) {
+      $out[$i]['until'] = $until
+      $out[$i]['reason'] = $reason
+    }
+  } else {
+    $out += [ordered]@{ ip = $ip; at = $nowB.ToString('o'); until = $until; reason = $reason }
   }
-  $s.burned = $arr
+  $s.burned = $out
 }
 # v1.10: an exit a window already used goes into the slot's burned[] when the window lets go of it
 # (release, reap). The next window then gets a fresh exit: claim puts that slot last, the boot
@@ -1697,22 +1999,37 @@ function Test-SlotFresh([int]$n) {
   $m = Measure-Slot $s 8
   if (-not $m.ok -or -not $m.trace -or -not $m.trace.ip) { return $false }
   $ip = [string]$m.trace.ip
-  if ($ip -ne [string]$s.ip) {
-    $s.ip = $ip; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
-    $s.verifiedAt = (Get-Date).ToString('o')
-    Save-Slot $s
-    Refresh-ClaimIp $n
-  }
-  if ($ip -notlike '*:*') { return $false }
-  if (Test-FamilyBad $ip) { return $false }
-  # v1.11: with WPOOL_DEDUPE_PREFIX=64 (default) an exit that only changes the interface id inside
-  # a /64 a window already used is not fresh either - the quota follows the /64, not the address.
-  $myKey = UniqKey $ip
-  $burnedKeys = @(Get-BurnedIps $s | ForEach-Object { UniqKey ([string]$_) })
-  if ($burnedKeys -contains $myKey) { return $false }
-  return $true
+  $lk = Lock-Slot $n 5000
+  if (-not $lk) { return $false }
+  try {
+    $cur = Get-Slot $n
+    if ([string]$cur.health -ne 'up' -or [int]$cur.pid -ne [int]$s.pid -or [long]$cur.pidStart -ne [long]$s.pidStart) { return $false }
+    if ($ip -ne [string]$cur.ip) {
+      $cur.ip = $ip
+      $cur.colo = [string]$m.trace.colo
+      $cur.warp = [string]$m.trace.warp
+      $cur.verifiedAt = (Get-Date).ToString('o')
+      Save-Slot $cur
+      Refresh-ClaimIp $n
+    }
+    if ($ip -notlike '*:*') { return $false }
+    if (Test-FamilyBad $ip) { return $false }
+    # v1.11: with WPOOL_DEDUPE_PREFIX=64 (default) an exit that only changes the interface id inside
+    # a /64 a window already used is not fresh either - the quota follows the /64, not the address.
+    if (Test-IpBurnedInSlot $cur $ip) { return $false }
+    return $true
+  } finally { $lk.Dispose() }
 }
 function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @(), [string]$BurnReason = 'dead') {
+  $lk = Lock-Slot $n 15000
+  if (-not $lk) { return @{ ok = $false; slot = $n; before = ''; after = ''; same64 = 0; reason = 'slot lock timeout' } }
+  try {
+    return (Rotate-SlotLocked $n -ForceIdentity:$ForceIdentity -MaxIdentity $MaxIdentity -WaitSec $WaitSec -AvoidFamilies $AvoidFamilies -BurnReason $BurnReason)
+  } finally { $lk.Dispose() }
+}
+# Caller holds the slot lock. The old exit is burned and ipSince moves only when a valid new exit
+# was reached; a failed rotation leaves the slot serving its old exit with its original ipSince.
+function Rotate-SlotLocked([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @(), [string]$BurnReason = 'dead') {
   $s = Get-Slot $n
   $oldIp = [string]$s.ip
   # How long the old exit served, measured before the rotation itself takes any time.
@@ -1723,8 +2040,7 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
     if ($lived -lt $FamQuickSec) { Add-FamilyOutcome $oldIp 'quick' }
     elseif ($lived -ge $FamGoodSec) { Add-FamilyOutcome $oldIp 'good' }
   }
-  if ($oldIp) { Add-Burned $s $oldIp $BurnReason; Save-Slot $s }
-  $manual = Use-Manual $n
+  $manual = Use-ManualLocked $n
   $success = $false
   $lastIp = $oldIp
   $oldPrefix = Get-Prefix64 $oldIp
@@ -1779,10 +2095,13 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
         $src = Join-Path $WgDir ([string]$cand)
         $dir = SlotDir $n
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-        Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'profile.conf') -Force
+        $candTxt = Read-FileText $src 2000
+        if ($null -eq $candTxt) { continue }
+        Write-FileAtomic (Join-Path $dir 'profile.conf') $candTxt
         $ms = Get-Slot $n
         $ms.wgFile = [string]$cand
         $ms.wgCandidates = [int]$mcands.Count
+        $ms.identity = 'manual'
         Save-Slot $ms
         $r = Start-Slot $n -PrevIp $oldIp -WaitSec 20 -AvoidBurned -AvoidBadFamily -NextEndpoint -AvoidFamilies $AvoidFamilies
         if (-not $r.ok) { continue }
@@ -1793,10 +2112,6 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
         }
         $lastIp = [string]$r.ip
         $success = $true
-        $ms = Get-Slot $n
-        $ms.wgFile = [string]$cand
-        $ms.wgCandidates = [int]$mcands.Count
-        Save-Slot $ms
         break
       }
       if (-not $success -and $tried -gt 0) {
@@ -1807,9 +2122,12 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
         if ($curWg) {
           $oldSrc = Join-Path $WgDir $curWg
           if (Test-Path -LiteralPath $oldSrc) {
-            $dir = SlotDir $n
-            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-            Copy-Item -LiteralPath $oldSrc -Destination (Join-Path $dir 'profile.conf') -Force
+            $oldTxt = Read-FileText $oldSrc 2000
+            if ($null -ne $oldTxt) {
+              $dir = SlotDir $n
+              if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+              Write-FileAtomic (Join-Path $dir 'profile.conf') $oldTxt
+            }
           }
         }
       }
@@ -1820,8 +2138,22 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
     $r = Start-Slot $n -WaitSec 25
     if ($r.ok) { $lastIp = [string]$r.ip }
   }
+  $newOk = [bool]($success -and $lastIp -and $lastIp -like '*:*' -and (-not $oldIp -or $lastIp -ne $oldIp))
   $s = Get-Slot $n
   $s.rotations = [int]$s.rotations + 1
+  $nowIso = (Get-Date).ToString('o')
+  if ($newOk) {
+    $burnKind = $(if ($BurnReason -ieq 'quota') { 'quota' } else { 'dead' })
+    if ($oldIp) { Add-Burned $s $oldIp $burnKind }
+    if ($s.PSObject.Properties['ipSince']) { $s.ipSince = $nowIso }
+    else { $s | Add-Member -NotePropertyName ipSince -NotePropertyValue $nowIso }
+    $s.ip = $lastIp
+    $s.health = 'up'
+  } else {
+    # A failed rotation leaves the slot's recorded exit and ipSince as they were.
+    if ($oldIp) { $s.ip = $oldIp }
+    if ([int]$s.pid -gt 0) { $s.health = 'degraded' }
+  }
   # One line per rotation: the /64 of both exits, how long the old exit lasted, why the launcher
   # rotated (v1.11: cause/source/matched/streak) and how many attempts came back in the same /64.
   # 'stats' and 'diagnose' read it to tell an IP-based limit from a time-based one.
@@ -1831,26 +2163,22 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
   if (-not $causeUsed) { $causeUsed = $Reason }
   try {
     $line = ConvertTo-Json -Compress -InputObject ([ordered]@{
-      at = (Get-Date).ToString('o'); slot = $n; owner = $ownerName; ok = [bool]$success;
+      at = $nowIso; slot = $n; owner = $ownerName; ok = [bool]$newOk;
       before = $oldIp; beforePrefix = (Get-Prefix64 $oldIp); after = $lastIp; afterPrefix = (Get-Prefix64 $lastIp);
       livedSec = $lived; endpoint = [string]$s.endpoint; reason = $Reason;
       cause = $causeUsed; source = $Source; matched = $Matched; streak = [int]$Streak;
       same64 = [int]$same64; dedupePrefix = [int]$DedupePrefix;
       beforeFamily = (Get-Family $oldIp); afterFamily = (Get-Family $lastIp) })
-    [IO.File]::AppendAllText((Join-Path $poolDir 'rotation-history.jsonl'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+    Write-HistoryLine $line
   } catch { }
-  if ($s.PSObject.Properties['ipSince']) { $s.ipSince = (Get-Date).ToString('o') }
-  else { $s | Add-Member -NotePropertyName ipSince -NotePropertyValue ((Get-Date).ToString('o')) }
-  if ($success) {
-    $s.health = 'up'
+  if ($newOk) {
     Write-Event 'rotate' @{ slot = $n; before = $oldIp; after = $lastIp; cause = $causeUsed; source = $Source; same64 = [int]$same64 }
   } else {
-    if ($s.pid -gt 0) { $s.health = 'degraded' }
     Write-Event 'rotate-failed' @{ slot = $n; before = $oldIp; after = $lastIp; cause = $causeUsed; source = $Source; same64 = [int]$same64 }
   }
   Save-Slot $s
   Refresh-ClaimIp $n
-  return @{ ok = $success; slot = $n; before = $oldIp; after = $lastIp; same64 = [int]$same64 }
+  return @{ ok = $newOk; slot = $n; before = $oldIp; after = $lastIp; same64 = [int]$same64 }
 }
 
 function Invoke-Up {
@@ -1881,61 +2209,81 @@ function Get-EffectiveCount([int]$configured) {
 # processes ('-Action start -Slot n'). Everything it touches is that slot's own files, under the
 # slot lock, so two children never collide.
 function Start-SlotFull([int]$n) {
-  # The daemon of another window may be restarting this slot right now: wait for its lock.
+  if ($WgDir) {
+    $dup = Get-WgDuplicate $n
+    if ($dup) {
+      Write-Event 'wg-duplicate' @{ slot = [int]$dup.slot; other = [int]$dup.other; file = [string]$dup.file }
+      Write-Host ('duplicate wireguard conf between slots ' + [int]$dup.other + ' and ' + [int]$dup.slot + ': ' + [string]$dup.file)
+      return $false
+    }
+  }
+  # Wait for any action already touching the slot, then release the lock: network probes
+  # (Measure-Slot / Wait-SlotHealthy) run without holding a slot lock.
   $lk = Lock-Slot $n 90000
   if (-not $lk) { Write-Host ('slot ' + $n + ' is locked by another pool action; skipped'); return $false }
+  $wasUp = $false; $pid0 = 0; $ticks0 = [long]0
   try {
-    if ($WgDir) {
-      $dup = Get-WgDuplicate $n
-      if ($dup) {
-        Write-Event 'wg-duplicate' @{ slot = [int]$dup.slot; other = [int]$dup.other; file = [string]$dup.file }
-        Write-Host ('duplicate wireguard conf between slots ' + [int]$dup.other + ' and ' + [int]$dup.slot + ': ' + [string]$dup.file)
-        return $false
+    $s = Get-Slot $n
+    if ([int]$s.port -eq (SlotPort $n) -and (Test-SlotProcess $s)) {
+      $wasUp = $true; $pid0 = [int]$s.pid; $ticks0 = [long]$s.pidStart
+    }
+  } finally { $lk.Dispose() }
+  if ($wasUp) {
+    $s0 = Get-Slot $n
+    $m = Measure-Slot $s0 8
+    if (-not $m.ok) { Start-Sleep -Seconds 2; $m = Measure-Slot $s0 8 }
+    if ($m.ok) {
+      $lk = Lock-Slot $n 5000
+      if ($lk) {
+        try {
+          $cur = Get-Slot $n
+          if ([int]$cur.pid -eq $pid0 -and [long]$cur.pidStart -eq $ticks0) {
+            $drift = ([string]$cur.ip -and [string]$cur.ip -ne [string]$m.trace.ip)
+            if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = [string]$cur.ip; after = [string]$m.trace.ip; by = 'start' } }
+            $cur.ip = [string]$m.trace.ip
+            $cur.colo = [string]$m.trace.colo
+            $cur.warp = [string]$m.trace.warp
+            $cur.health = 'up'
+            $cur.verifiedAt = (Get-Date).ToString('o')
+            Save-Slot $cur
+            if ($drift) { Refresh-ClaimIp $n }
+            Write-Host ('slot ' + $n + ' already up on port ' + (SlotPort $n) + ' ip ' + $cur.ip)
+            return $true
+          }
+        } finally { $lk.Dispose() }
       }
     }
-    $s = Get-Slot $n
-    $expected = SlotPort $n
-    if ([int]$s.port -eq $expected -and (Test-SlotProcess $s)) {
-      $m = Measure-Slot $s 8
-      if (-not $m.ok) { Start-Sleep -Seconds 2; $m = Measure-Slot $s 8 }
-      if ($m.ok) {
-        $s.ip = [string]$m.trace.ip
-        $s.colo = [string]$m.trace.colo
-        $s.warp = [string]$m.trace.warp
-        $s.health = 'up'
-        $s.verifiedAt = (Get-Date).ToString('o')
-        Save-Slot $s
-        Write-Host ('slot ' + $n + ' already up on port ' + $expected + ' ip ' + $s.ip)
-        return $true
-      }
+  }
+  $ok = $false
+  # Measured: a slot that gets no handshake reply usually has a stalled UDP path, not a bad
+  # identity -- the same identity and endpoint answer again from a new process (new source
+  # port). So attempt 2 only restarts; attempt 3 registers a new identity.
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    try {
+      $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
+      if ($r.ok) { $ok = $true; break }
+      Write-Event 'slot-attempt' @{ slot = $n; attempt = $attempt; ok = $false; reason = $r.reason }
+      Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' failed: ' + $r.reason)
+    } catch {
+      Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' error: ' + $_.Exception.Message)
+      Write-Event 'slot-error' @{ slot = $n; attempt = $attempt; error = $_.Exception.Message }
     }
     Stop-SlotProcess $n | Out-Null
-    $ok = $false
-    # Measured: a slot that gets no handshake reply usually has a stalled UDP path, not a bad
-    # identity -- the same identity and endpoint answer again from a new process (new source
-    # port). So attempt 2 only restarts; attempt 3 registers a new identity.
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+  }
+  if (-not $ok) {
+    $lk = Lock-Slot $n 5000
+    if ($lk) {
       try {
-        $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
-        if ($r.ok) { $ok = $true; break }
-        Write-Event 'slot-attempt' @{ slot = $n; attempt = $attempt; ok = $false; reason = $r.reason }
-        Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' failed: ' + $r.reason)
-      } catch {
-        Write-Host ('slot ' + $n + ' attempt ' + $attempt + ' error: ' + $_.Exception.Message)
-        Write-Event 'slot-error' @{ slot = $n; attempt = $attempt; error = $_.Exception.Message }
-      }
-      Stop-SlotProcess $n | Out-Null
+        $s = Get-Slot $n
+        $s.health = 'down'
+        $s.ip = ''
+        $s.warp = ''
+        Save-Slot $s
+      } finally { $lk.Dispose() }
     }
-    if (-not $ok) {
-      $s = Get-Slot $n
-      $s.health = 'down'
-      $s.ip = ''
-      $s.warp = ''
-      Save-Slot $s
-      Write-Host ('slot ' + $n + ' is down')
-    }
-    return $ok
-  } finally { $lk.Dispose() }
+    Write-Host ('slot ' + $n + ' is down')
+  }
+  return $ok
 }
 function Invoke-StartOne {
   if ($Slot -le 0) { Write-Host 'start requires -Slot'; return 1 }
@@ -1943,6 +2291,26 @@ function Invoke-StartOne {
   Ensure-Bins | Out-Null
   if (Start-SlotFull $Slot) { return 0 }
   return 3
+}
+# Single source of truth for the command line of every child warp-pool process (boot waves,
+# verify probes, spawn and daemon reload), so settings forwarded by the launcher reach the child.
+function Get-PoolChildArgs([string]$childAction, [int]$childSlot = 0, [string]$childThen = '') {
+  $a = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action ' + $childAction
+  if ($childThen) { $a += ' -Then ' + $childThen }
+  if ($childSlot -gt 0) { $a += ' -Slot ' + [string]$childSlot }
+  $a += ' -State "' + $State + '"'
+  $a += ' -Max ' + [int]$Max
+  $a += ' -Count ' + [int]$Count
+  $a += ' -PortBase ' + [int]$PortBase
+  $a += ' -DedupeTries ' + [int]$DedupeTries
+  $a += ' -HealthSec ' + [int]$HealthSec
+  $a += ' -LeaseMin ' + [int]$LeaseMin
+  $a += ' -BurnedTtlHours ' + [int]$BurnedTtlHours
+  if ($WgDir) { $a += ' -WgDir "' + [string]$WgDir + '"' }
+  if ($TraceUrl) { $a += ' -TraceUrl "' + [string]$TraceUrl + '"' }
+  if ($AllowWarpTunnel) { $a += ' -AllowWarpTunnel' }
+  if ($Force) { $a += ' -Force' }
+  return $a
 }
 function Invoke-UpLocked {
   $Count = Get-EffectiveCount $Count
@@ -1985,7 +2353,7 @@ function Invoke-UpLocked {
     Write-UpProgress ($n - 1) $Count ('slot ' + $n)
     if ($bootPar -le 1) { [void](Start-SlotFull $n); continue }
     $log = Join-Path $poolDir ('boot-' + (SlotName $n) + '.log')
-    $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action start -Slot ' + [string]$n + ' -State "' + $State + '"'
+    $cmd = Get-PoolChildArgs 'start' $n
     try {
       $wave += Start-Process -FilePath $psx -ArgumentList $cmd -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
       $waveSlots += $n
@@ -1995,7 +2363,7 @@ function Invoke-UpLocked {
       foreach ($wn in $waveSlots) {
         $ws = Get-Slot $wn
         if ($ws.health -eq 'up' -and $ws.ip) { Write-Host ('slot ' + $wn + ' up: ' + [string]$ws.ip) }
-        else { Write-Host ('slot ' + $wn + ' is down (see pool\' + (SlotName $wn) + '.log)') }
+        else { Write-Host ('slot ' + $wn + ' is down (see pool\' + 'boot-' + (SlotName $wn) + '.log)') }
       }
       $wave = @()
       $waveSlots = @()
@@ -2039,13 +2407,39 @@ function Invoke-Status {
       $batch = @($due[$i..([Math]::Min($i + $par - 1, $due.Count - 1))])
       $procs = @()
       foreach ($n in $batch) {
-        $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action verify -Slot ' + [string]$n + ' -State "' + $State + '"'
+        $cmd = Get-PoolChildArgs 'verify' $n
         try { $procs += Start-Process -FilePath $psx -ArgumentList $cmd -WindowStyle Hidden -PassThru } catch { }
       }
       foreach ($p in $procs) { try { [void]$p.WaitForExit(30000) } catch { } }
     }
   } elseif ($due.Count) {
-    foreach ($n in $due) { $s = Get-Slot $n; $m = Measure-Slot $s 8; Save-Slot $s }
+    foreach ($n in $due) {
+      $s = Get-Slot $n
+      $pid0 = [int]$s.pid; $ticks0 = [long]$s.pidStart; $ip0 = [string]$s.ip
+      $m = Measure-Slot $s 8
+      $lk = Lock-Slot $n 5000
+      if (-not $lk) { continue }
+      try {
+        $cur = Get-Slot $n
+        if ([int]$cur.pid -ne $pid0 -or [long]$cur.pidStart -ne $ticks0) { continue }
+        if ($m.ok) {
+          $newIp = [string]$m.trace.ip
+          $drift = ($ip0 -and $ip0 -ne $newIp)
+          if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = $ip0; after = $newIp; by = 'status' } }
+          $cur.ip = $newIp
+          $cur.colo = [string]$m.trace.colo
+          $cur.warp = [string]$m.trace.warp
+          $cur.health = 'up'
+          $cur.verifiedAt = (Get-Date).ToString('o')
+          Save-Slot $cur
+          if ($drift) { Refresh-ClaimIp $n }
+        } else {
+          if (-not (Test-SlotProcess $cur) -or -not (Test-Port ([int]$cur.port))) { $cur.health = 'down' }
+          else { $cur.health = 'degraded' }
+          Save-Slot $cur
+        }
+      } finally { $lk.Dispose() }
+    }
   }
   $slots = @(Get-AllSlots)
   Update-Uniqueness $slots
@@ -2078,7 +2472,7 @@ function Invoke-Claim {
     if ($order -contains $n) { continue }
     $sn = Get-Slot $n
     $ipn = [string]$sn.ip
-    if ((Test-FamilyBad $ipn) -or ($ipn -and @(Get-BurnedIps $sn) -contains $ipn)) { $bad += $n }
+    if ((Test-FamilyBad $ipn) -or ($ipn -and (Test-IpBurnedInSlot $sn $ipn))) { $bad += $n }
     else { $good += [pscustomobject]@{ n = $n; score = (Get-FamilyScore $ipn $famAll) } }
   }
   $order += @($good | Sort-Object @{ Expression = 'score'; Descending = $true }, n | ForEach-Object { [int]$_.n }) + $bad
@@ -2086,8 +2480,16 @@ function Invoke-Claim {
   foreach ($n in $order) {
     $remaining = [int][Math]::Max(0, ($end - (Get-Date)).TotalMilliseconds)
     if ($remaining -le 0) { break }
-    $lock = Lock-Slot $n $remaining
-    if (-not $lock) { continue }
+    # The instance may still be named by other slots: lock every involved slot in ascending order
+    # before revalidating and writing claim/egress/slot files.
+    $owned = @()
+    foreach ($m in $nums) {
+      if ($m -eq $n) { continue }
+      $om = Get-Slot $m
+      if ($om.owner -and [string]$om.owner.instance -eq $Instance) { $owned += $m }
+    }
+    $locks = Lock-Slots (@($n) + $owned) $remaining
+    if (-not $locks) { continue }
     try {
       $s = Get-Slot $n
       if ($s.health -ne 'up' -or -not $s.ip) { continue }
@@ -2103,13 +2505,22 @@ function Invoke-Claim {
         # unknown owner keeps it.
         if ((Test-OwnerAlive $s.owner) -ne $false) { continue }
         Add-UsedExit $s
-        Remove-Item -LiteralPath (Join-Path $claimsDir ($ownerInstance + '.json')) -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Instance-EgressPath $ownerInstance) -Force -ErrorAction SilentlyContinue
-        Write-Event 'reap' @{ instance = $ownerInstance; slot = $n; reason = 'owner-gone-on-claim' }
+        $ocPath = Join-Path $claimsDir ($ownerInstance + '.json')
+        $oc = Read-Json $ocPath
+        if ($oc -and $oc.PSObject.Properties['slot'] -and [int]$oc.slot -eq $n -and [string]$oc.instance -eq $ownerInstance) {
+          Remove-Item -LiteralPath $ocPath -Force -ErrorAction SilentlyContinue
+          $egPath = Instance-EgressPath $ownerInstance
+          $eg = Read-Json $egPath
+          if ($eg -and $eg.PSObject.Properties['slot'] -and [int]$eg.slot -eq $n) {
+            Remove-Item -LiteralPath $egPath -Force -ErrorAction SilentlyContinue
+          }
+          Write-Event 'reap' @{ instance = $ownerInstance; slot = $n; reason = 'owner-gone-on-claim' }
+        }
       }
       $now = (Get-Date).ToString('o')
       $at = $now
-      if ($existing -and [int]$existing.slot -eq $n -and $existing.at) { $at = [string]$existing.at }
+      $existingNow = Read-Json $claimPath
+      if ($existingNow -and [int]$existingNow.slot -eq $n -and $existingNow.at) { $at = [string]$existingNow.at }
       $owner = [ordered]@{ instance = $Instance; at = $at; renewedAt = $now }
       if ($ownerId) {
         $owner.kind = 'process'; $owner.pid = [int]$ownerId.pid; $owner.ticks = [long]$ownerId.ticks; $owner.process = [string]$ownerId.name
@@ -2125,21 +2536,15 @@ function Invoke-Claim {
       # Plan: instances\<instance>\egress.json says exactly where this instance leaves from.
       Write-Json (Instance-EgressPath $Instance) ([ordered]@{ slot = $n; port = [int]$s.port; proxy = ('http://127.0.0.1:' + $s.port); ip = [string]$s.ip; colo = [string]$s.colo })
       # The instance moved to another slot (its old one went down): the old slot stops naming it.
-      foreach ($m in $nums) {
+      foreach ($m in $owned) {
         if ($m -eq $n) { continue }
         $o = Get-Slot $m
-        if (-not $o.owner -or [string]$o.owner.instance -ne $Instance) { continue }
-        $lk = Lock-Slot $m 2000
-        if (-not $lk) { continue }
-        try {
-          $o = Get-Slot $m
-          if ($o.owner -and [string]$o.owner.instance -eq $Instance) { $o.owner = $null; Save-Slot $o }
-        } finally { $lk.Dispose() }
+        if ($o.owner -and [string]$o.owner.instance -eq $Instance) { $o.owner = $null; Save-Slot $o }
       }
       Write-Event 'claim' @{ instance = $Instance; slot = $n; port = [int]$s.port; ownerPid = $(if ($ownerId) { [int]$ownerId.pid } else { 0 }) }
       Write-Host ('claimed slot ' + $n + ' port ' + $s.port + ' for ' + $Instance)
       return 0
-    } finally { $lock.Dispose() }
+    } finally { Dispose-Locks $locks }
   }
   Write-Host ('no free slot for ' + $Instance)
   return 7
@@ -2149,6 +2554,7 @@ function Invoke-Release {
   if ($Instance -notmatch '^[A-Za-z0-9._-]{1,64}$') { Write-Host 'bad Instance name'; return 1 }
   Ensure-Dirs
   $claimPath = Join-Path $claimsDir ($Instance + '.json')
+  $egressPath = Instance-EgressPath $Instance
   $nums = @()
   $existing = Read-Json $claimPath
   if ($existing -and $existing.slot) { $nums += [int]$existing.slot }
@@ -2168,10 +2574,16 @@ function Invoke-Release {
         Save-Slot $s
         Write-Event 'release' @{ instance = $Instance; slot = $n }
       }
+      $c = Read-Json $claimPath
+      if ($c -and [string]$c.instance -eq $Instance -and $c.PSObject.Properties['slot'] -and [int]$c.slot -eq $n) {
+        Remove-Item -LiteralPath $claimPath -Force -ErrorAction SilentlyContinue
+        $eg = Read-Json $egressPath
+        if (-not $eg -or -not $eg.PSObject.Properties['slot'] -or [int]$eg.slot -eq $n) {
+          Remove-Item -LiteralPath $egressPath -Force -ErrorAction SilentlyContinue
+        }
+      }
     } finally { $lock.Dispose() }
   }
-  Remove-Item -LiteralPath $claimPath -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Instance-EgressPath $Instance) -Force -ErrorAction SilentlyContinue
   Write-Host ('released ' + $Instance)
   return 0
 }
@@ -2187,10 +2599,10 @@ function Invoke-SwapToSpare([int]$from) {
   $claimPath = Join-Path $claimsDir ($Instance + '.json')
   $claim = Read-Json $claimPath
   if (-not $claim -or [int]$claim.slot -ne $from) { return 0 }
-  $src = Get-Slot $from
-  $oldIp = [string]$src.ip
-  $oldFam = Get-Family $oldIp
-  $oldPrefix = Get-Prefix64 $oldIp
+  $src0 = Get-Slot $from
+  $oldIp0 = [string]$src0.ip
+  $oldFam0 = Get-Family $oldIp0
+  $oldPrefix0 = Get-Prefix64 $oldIp0
   $all = Read-Families
   $cands = @()
   foreach ($n in @(Get-SlotNumbers)) {
@@ -2199,24 +2611,61 @@ function Invoke-SwapToSpare([int]$from) {
     if ($s.health -ne 'up' -or -not $s.ip) { continue }
     if ($s.owner -and (Test-OwnerAlive $s.owner) -ne $false) { continue }
     $ip = [string]$s.ip
-    if ((Get-Family $ip) -eq $oldFam) { continue }
+    if ((Get-Family $ip) -eq $oldFam0) { continue }
     # v1.11: a spare in the same /64 as the exit that just hit the limit is the same quota bucket.
-    if ($oldPrefix -and (Test-SamePrefix64 $ip $oldIp)) { continue }
+    if ($oldPrefix0 -and (Test-SamePrefix64 $ip $oldIp0)) { continue }
     if (Test-FamilyBad $ip) { continue }
-    if (@(Get-BurnedIps $s) -contains $ip) { continue }
+    if (Test-IpBurnedInSlot $s $ip) { continue }
     $cands += [pscustomobject]@{ n = $n; score = (Get-FamilyScore $ip $all) }
   }
   foreach ($c in @($cands | Sort-Object @{ Expression = 'score'; Descending = $true }, n)) {
     $n = [int]$c.n
-    $lk = Lock-Slot $n 2000
-    if (-not $lk) { continue }
+    $locks = Lock-Slots @($from, $n) 3000
+    if (-not $locks) { continue }
+    $snap = $null
+    $oldIp = ''; $oldFam = ''; $oldPrefix = ''
     try {
+      $claimNow = Read-Json $claimPath
+      if (-not $claimNow -or [int]$claimNow.slot -ne $from -or [string]$claimNow.instance -ne $Instance) { continue }
+      $src = Get-Slot $from
+      $oldIp = [string]$src.ip
+      if (-not $oldIp) { continue }
+      $oldFam = Get-Family $oldIp
+      $oldPrefix = Get-Prefix64 $oldIp
       $s = Get-Slot $n
+      if ($s.health -ne 'up' -or -not $s.ip) { continue }
       if ($s.owner -and (Test-OwnerAlive $s.owner) -ne $false) { continue }
+      $ip = [string]$s.ip
+      if ((Get-Family $ip) -eq $oldFam) { continue }
+      if ($oldPrefix -and (Test-SamePrefix64 $ip $oldIp)) { continue }
+      if (Test-FamilyBad $ip) { continue }
+      if (Test-IpBurnedInSlot $s $ip) { continue }
       if (-not (Test-SlotProcess $s)) { continue }
-      $m = Measure-Slot $s 6
-      if (-not $m.ok -or (Get-Family ([string]$m.trace.ip)) -eq $oldFam -or (Test-FamilyBad ([string]$m.trace.ip))) { continue }
-      if ($oldPrefix -and (Test-SamePrefix64 ([string]$m.trace.ip) $oldIp)) { continue }
+      $snap = [pscustomobject]@{
+        slot = $n; port = [int]$s.port; pid = [int]$s.pid; pidStart = [long]$s.pidStart;
+        ip = $ip; conf = [string]$s.conf; health = [string]$s.health
+      }
+    } finally { Dispose-Locks $locks }
+    if (-not $snap) { continue }
+    # Measure outside every slot lock; the state is revalidated before applying the swap.
+    $m = Measure-Slot $snap 6
+    if (-not $m.ok -or -not $m.trace) { continue }
+    $newIp = [string]$m.trace.ip
+    if (-not $newIp) { continue }
+    if ((Get-Family $newIp) -eq $oldFam -or (Test-FamilyBad $newIp)) { continue }
+    if ($oldPrefix -and (Test-SamePrefix64 $newIp $oldIp)) { continue }
+    $locks = Lock-Slots @($from, $n) 3000
+    if (-not $locks) { continue }
+    try {
+      $claimNow = Read-Json $claimPath
+      if (-not $claimNow -or [int]$claimNow.slot -ne $from -or [string]$claimNow.instance -ne $Instance) { continue }
+      $src = Get-Slot $from
+      $s = Get-Slot $n
+      if ([string]$src.ip -ne $oldIp) { continue }
+      if ([int]$s.pid -ne [int]$snap.pid -or [long]$s.pidStart -ne [long]$snap.pidStart -or [string]$s.ip -ne $snap.ip -or [int]$s.port -ne [int]$snap.port) { continue }
+      if ($s.health -ne 'up' -or -not $s.ip) { continue }
+      if ($s.owner -and (Test-OwnerAlive $s.owner) -ne $false) { continue }
+      if (Test-IpBurnedInSlot $s $newIp) { continue }
       # The old exit: same bookkeeping as Rotate-Slot (family outcome, burned[], history line).
       $lived = -1
       if ($src.PSObject.Properties['ipSince'] -and $src.ipSince) { try { $lived = [int]((Get-Date) - [DateTime]::Parse([string]$src.ipSince)).TotalSeconds } catch { } }
@@ -2227,37 +2676,36 @@ function Invoke-SwapToSpare([int]$from) {
       }
       $now = (Get-Date).ToString('o')
       $owner = $src.owner
-      if (-not $owner) { $owner = $claim.owner }
-      $s.ip = [string]$m.trace.ip; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
+      if (-not $owner) { $owner = $claimNow.owner }
+      $s.ip = $newIp; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
       $s.health = 'up'; $s.verifiedAt = $now; $s.owner = $owner
       if ($s.PSObject.Properties['ipSince']) { $s.ipSince = $now } else { $s | Add-Member -NotePropertyName ipSince -NotePropertyValue $now }
-      Save-Slot $s
-      $src = Get-Slot $from
       # v1.14: a swap caused by quota burns the old exit as quota (short TTL); any other cause is dead.
       $burnReason = $(if (@('quota', 'watcher') -contains $Reason.ToLowerInvariant()) { 'quota' } else { 'dead' })
       if ($oldIp) { Add-Burned $src $oldIp $burnReason }
       $src.owner = $null
+      Save-Slot $s
       Save-Slot $src
       $claim2 = [ordered]@{
         instance = $Instance; slot = $n; port = [int]$s.port; proxy = ('http://127.0.0.1:' + $s.port);
-        ip = [string]$s.ip; at = [string]$claim.at; renewedAt = $now; owner = $owner
+        ip = [string]$s.ip; at = [string]$claimNow.at; renewedAt = $now; owner = $owner
       }
       Write-Json $claimPath $claim2
       Write-Json (Instance-EgressPath $Instance) ([ordered]@{ slot = $n; port = [int]$s.port; proxy = ('http://127.0.0.1:' + $s.port); ip = [string]$s.ip; colo = [string]$s.colo })
       try {
         $line = ConvertTo-Json -Compress -InputObject ([ordered]@{
           at = $now; slot = $from; owner = $Instance; ok = $true; swap = $n;
-          before = $oldIp; beforePrefix = (Get-Prefix64 $oldIp); after = [string]$s.ip; afterPrefix = (Get-Prefix64 ([string]$s.ip));
+          before = $oldIp; beforePrefix = $oldPrefix; after = [string]$s.ip; afterPrefix = (Get-Prefix64 ([string]$s.ip));
           livedSec = $lived; endpoint = [string]$src.endpoint; reason = $Reason;
           cause = $(if ($Cause) { $Cause } else { $Reason }); source = $Source; matched = $Matched; streak = [int]$Streak;
           same64 = 0; dedupePrefix = [int]$DedupePrefix;
           beforeFamily = $oldFam; afterFamily = (Get-Family ([string]$s.ip)) })
-        [IO.File]::AppendAllText((Join-Path $poolDir 'rotation-history.jsonl'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        Write-HistoryLine $line
       } catch { }
       Write-Event 'swap' @{ instance = $Instance; from = $from; to = $n; before = $oldIp; after = [string]$s.ip; lived = $lived }
       Write-Host ('swapped ' + $Instance + ' from slot ' + $from + ' to slot ' + $n + ' port ' + $s.port + ' ip ' + $s.ip)
       return $n
-    } finally { $lk.Dispose() }
+    } finally { Dispose-Locks $locks }
   }
   return 0
 }
@@ -2265,24 +2713,19 @@ function Invoke-Rotate {
   Ensure-Dirs
   if ($Slot -le 0) { Write-Host 'rotate requires -Slot'; return 1 }
   if (-not (Test-Path -LiteralPath (SlotJsonPath $Slot))) { Write-Host ('slot ' + $Slot + ' not found'); return 3 }
-  $swapped = 0
   $boot = ($Reason -ieq 'boot')
   # v1.15: the old pre-rotation gate (Test-PoolExhausted) fired forever on a pool that had used
   # its /64s once, so the rotation was never tried again. The gate is now empirical: Test-RotateDry
   # reads what the last quota/watcher rotations actually got. boot/swap/reaper pass untouched.
   $gate = ($Reason -ieq 'quota' -or $Reason -ieq 'watcher')
-  $lk0 = Lock-Slot $Slot 10000
-  if ($lk0) {
-    try {
-      # v1.10: a window that just started (Reason boot) keeps a fresh slot as it is: no rotation.
-      if ($boot -and (Test-SlotFresh $Slot)) {
-        Write-Event 'boot-fresh' @{ slot = $Slot; ip = [string](Get-Slot $Slot).ip; instance = $Instance }
-        Write-Host ('slot ' + $Slot + ' is fresh; kept ' + [string](Get-Slot $Slot).ip)
-        return 0
-      }
-      $swapped = Invoke-SwapToSpare $Slot
-    } finally { $lk0.Dispose() }
+  # v1.10: a window that just started (Reason boot) keeps a fresh slot as it is: no rotation.
+  if ($boot -and (Test-SlotFresh $Slot)) {
+    Write-Event 'boot-fresh' @{ slot = $Slot; ip = [string](Get-Slot $Slot).ip; instance = $Instance }
+    Write-Host ('slot ' + $Slot + ' is fresh; kept ' + [string](Get-Slot $Slot).ip)
+    return 0
   }
+  # Swap takes the two slot locks in ascending order itself; no surrounding slot lock.
+  $swapped = Invoke-SwapToSpare $Slot
   if ($swapped -gt 0) {
     $slots = @(Get-AllSlots)
     Write-PoolStatus $slots
@@ -2295,15 +2738,16 @@ function Invoke-Rotate {
     if ($dryR -and [bool]$dryR.dry) {
       $exR = $null
       try { $exR = Test-PoolExhausted } catch { $exR = $null }
-      Write-Event 'pool-exhausted' @{ slot = $Slot; available = $(if ($exR) { [int]$exR.available } else { 0 }); nextFreeAt = $(if ($exR) { [string]$exR.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR.tries; fresh = [int]$dryR.fresh; windowMin = [int]$dryR.windowMin }
+      Write-Event 'pool-exhausted' @{ slot = $Slot; available64 = $(if ($exR) { [int]$exR.available64 } else { 0 }); nextFreeAt = $(if ($exR) { [string]$exR.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR.tries; fresh = [int]$dryR.fresh; windowMin = [int]$dryR.windowMin }
       Write-Host ('pool dry: the last ' + [int]$dryR.tries + ' quota/watcher rotation(s) in ' + [int]$dryR.windowMin + ' min found no fresh /64; rotation stopped')
       return 9
     }
   }
-  # Same slot lock as claim/release: concurrent rotators (launcher + dispatcher) would
-  # otherwise spawn two wireproxies on one port. Never hold it past this call.
+  # One single slot lock for the whole rotation, with no release between decisions; concurrent
+  # rotators (launcher + dispatcher) never race a swap or respawn on the same slot.
   $lock = Lock-Slot $Slot 10000
   if (-not $lock) { Write-Host ('slot ' + $Slot + ' is locked; rotate aborted'); return 4 }
+  $before = ''; $after = ''; $rotOk = $false
   try {
     $s = Get-Slot $Slot
     if (-not (Test-SlotProcess $s)) {
@@ -2314,45 +2758,46 @@ function Invoke-Rotate {
     $before = [string]$s.ip
     $forceId = $Force -or ($RotateMode -eq 'identity')
     $burnReason = $(if (@('quota', 'watcher') -contains $Reason.ToLowerInvariant()) { 'quota' } else { 'dead' })
-    $r = Rotate-Slot $Slot -ForceIdentity:$forceId -MaxIdentity 2 -WaitSec 20 -BurnReason $burnReason
+    $r = Rotate-SlotLocked $Slot -ForceIdentity:$forceId -MaxIdentity 2 -WaitSec 20 -BurnReason $burnReason
+    $rotOk = [bool]$r.ok
     $after = [string](Get-Slot $Slot).ip
-    # v1.15: the rotation was really tried. If it left no fresh /64 (failed, same /64 or a burned
-    # family) and the recent history is dry too, stop honestly with exit 9: the launcher preserves
-    # the session instead of resuming on the same quota bucket and rotating in a loop.
-    if ($gate -and (-not $r.ok -or -not $after -or (Test-SamePrefix64 $after $before) -or (Test-FamilyBad $after))) {
-      $dryR2 = $null
-      try { $dryR2 = Test-RotateDry } catch { $dryR2 = $null }
-      if ($dryR2 -and [bool]$dryR2.dry) {
-        $exR2 = $null
-        try { $exR2 = Test-PoolExhausted } catch { $exR2 = $null }
-        Write-Event 'pool-exhausted' @{ slot = $Slot; available = $(if ($exR2) { [int]$exR2.available } else { 0 }); nextFreeAt = $(if ($exR2) { [string]$exR2.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR2.tries; fresh = [int]$dryR2.fresh; windowMin = [int]$dryR2.windowMin }
-        Write-Host ('pool dry: slot ' + $Slot + ' rotation gave ' + $after + ' (no fresh /64); ' + [int]$dryR2.tries + ' quota/watcher rotation(s) in ' + [int]$dryR2.windowMin + ' min were dry; rotation stopped')
-        return 9
-      }
-    }
-    # v1.10: at boot a rotation that ends on a burned family (or none at all) still has a way out:
-    # a free spare that came up good meanwhile. The window has not started OpenCode yet, so even a
-    # terminal window can change port. Measured 02/12: window 3 started on 243c::39c this way.
-    if ($boot -and (-not $r.ok -or (Test-FamilyBad $after))) {
-      $sw = Invoke-SwapToSpare $Slot
-      if ($sw -gt 0) {
-        $slots = @(Get-AllSlots)
-        Write-PoolStatus $slots
-        Show-Table $slots
-        return 0
-      }
-    }
-    Write-Host ('slot ' + $Slot + ' ip before=' + $before + ' after=' + $after)
-    $slots = @(Get-AllSlots)
-    Update-Uniqueness $slots
-    $slots = @(Get-AllSlots)
-    Write-PoolStatus $slots
-    Show-Table $slots
-    # v1.11: a new address inside the old /64 is not a new exit; the caller is told so (exit 2)
-    # and verifies the current one instead of resuming the chat on the same quota bucket.
-    if ($r.ok -and $after -like '*:*' -and -not (Test-SamePrefix64 $after $before)) { return 0 }
-    return 2
   } finally { $lock.Dispose() }
+  # v1.15: the rotation was really tried. If it left no fresh /64 (failed, same /64 or a burned
+  # family) and the recent history is dry too, stop honestly with exit 9: the launcher preserves
+  # the session instead of resuming on the same quota bucket and rotating in a loop.
+  if ($gate -and (-not $rotOk -or -not $after -or (Test-SamePrefix64 $after $before) -or (Test-FamilyBad $after))) {
+    $dryR2 = $null
+    try { $dryR2 = Test-RotateDry } catch { $dryR2 = $null }
+    if ($dryR2 -and [bool]$dryR2.dry) {
+      $exR2 = $null
+      try { $exR2 = Test-PoolExhausted } catch { $exR2 = $null }
+      Write-Event 'pool-exhausted' @{ slot = $Slot; available64 = $(if ($exR2) { [int]$exR2.available64 } else { 0 }); nextFreeAt = $(if ($exR2) { [string]$exR2.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR2.tries; fresh = [int]$dryR2.fresh; windowMin = [int]$dryR2.windowMin }
+      Write-Host ('pool dry: slot ' + $Slot + ' rotation gave ' + $after + ' (no fresh /64); ' + [int]$dryR2.tries + ' quota/watcher rotation(s) in ' + [int]$dryR2.windowMin + ' min were dry; rotation stopped')
+      return 9
+    }
+  }
+  # v1.10: at boot a rotation that ends on a burned family (or none at all) still has a way out:
+  # a free spare that came up good meanwhile. The window has not started OpenCode yet, so even a
+  # terminal window can change port. Measured 02/12: window 3 started on 243c::39c this way.
+  if ($boot -and (-not $rotOk -or (Test-FamilyBad $after))) {
+    $sw = Invoke-SwapToSpare $Slot
+    if ($sw -gt 0) {
+      $slots = @(Get-AllSlots)
+      Write-PoolStatus $slots
+      Show-Table $slots
+      return 0
+    }
+  }
+  Write-Host ('slot ' + $Slot + ' ip before=' + $before + ' after=' + $after)
+  $slots = @(Get-AllSlots)
+  Update-Uniqueness $slots
+  $slots = @(Get-AllSlots)
+  Write-PoolStatus $slots
+  Show-Table $slots
+  # v1.11: a new address inside the old /64 is not a new exit; the caller is told so (exit 2)
+  # and verifies the current one instead of resuming the chat on the same quota bucket.
+  if ($rotOk -and $after -like '*:*' -and -not (Test-SamePrefix64 $after $before)) { return 0 }
+  return 2
 }
 function Invoke-Verify {
   Ensure-Dirs
@@ -2361,56 +2806,93 @@ function Invoke-Verify {
   if ($nums.Count -eq 0) { Write-Host 'no slots'; return 3 }
   $dead = $false; $bad = $false
   foreach ($n in $nums) {
-    $s = Get-Slot $n
-    $m = Measure-Slot $s 8
+    $s0 = Get-Slot $n
+    $pid0 = [int]$s0.pid; $ticks0 = [long]$s0.pidStart; $ip0 = [string]$s0.ip
+    # Network probe and confirm sleep run outside every slot lock.
+    $m = Measure-Slot $s0 8
     # v1.13: one lost trace on a live tunnel is a slow path, not a dead slot. The daemon already
     # confirms before calling a slot degraded; 'verify' now does the same, so quotaSlots (and the
     # INICIAR-POOL clamp that reads it) do not undercount an exit that still passes traffic.
-    if (-not $m.ok -and $m.reason -eq 'no trace' -and (Test-SlotProcess $s) -and (Test-Port ([int]$s.port))) {
+    if (-not $m.ok -and $m.reason -eq 'no trace' -and (Test-SlotProcess $s0) -and (Test-Port ([int]$s0.port))) {
       Start-Sleep -Seconds 3
-      $m = Measure-Slot $s 10
+      $m = Measure-Slot $s0 10
     }
     if (-not $m.ok) {
-      if (-not (Test-SlotProcess $s) -or -not (Test-Port ([int]$s.port))) { $s.health = 'down'; $dead = $true }
-      else { $s.health = 'degraded'; $bad = $true }
-      Save-Slot $s
+      $alive = Test-SlotProcess $s0
+      $portOpen = Test-Port ([int]$s0.port)
+      $lk = Lock-Slot $n 5000
+      if (-not $lk) { Write-Host ('slot ' + $n + ': ' + $m.reason); continue }
+      try {
+        $cur = Get-Slot $n
+        if ([int]$cur.pid -ne $pid0 -or [long]$cur.pidStart -ne $ticks0) { continue }
+        if (-not $alive -or -not $portOpen) { $cur.health = 'down'; $dead = $true }
+        else { $cur.health = 'degraded'; $bad = $true }
+        Save-Slot $cur
+      } finally { $lk.Dispose() }
       Write-Host ('slot ' + $n + ': ' + $m.reason)
       continue
     }
-    # v1.12: the daemon now probes the healthy slots through 'verify' children, so the drift is
-    # detected here too: whoever measures it, the claim and egress.json follow the new exit.
-    $drift = ([string]$s.ip -and [string]$s.ip -ne [string]$m.trace.ip)
-    if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = [string]$s.ip; after = [string]$m.trace.ip; by = 'verify' } }
-    $s.ip = [string]$m.trace.ip
-    $s.colo = [string]$m.trace.colo
-    $s.warp = [string]$m.trace.warp
-    $s.health = 'up'
-    $s.verifiedAt = (Get-Date).ToString('o')
-    Save-Slot $s
-    if ($drift) { Refresh-ClaimIp $n }
+    $traceIp = [string]$m.trace.ip
+    $traceColo = [string]$m.trace.colo
+    $traceWarp = [string]$m.trace.warp
+    $lk = Lock-Slot $n 5000
+    if (-not $lk) { $bad = $true; continue }
+    try {
+      $cur = Get-Slot $n
+      if ([int]$cur.pid -ne $pid0 -or [long]$cur.pidStart -ne $ticks0) { continue }
+      # v1.12: the daemon now probes the healthy slots through 'verify' children, so the drift is
+      # detected here too: whoever measures it, the claim and egress.json follow the new exit.
+      $drift = ([string]$cur.ip -and [string]$cur.ip -ne $traceIp)
+      if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = [string]$cur.ip; after = $traceIp; by = 'verify' } }
+      $cur.ip = $traceIp
+      $cur.colo = $traceColo
+      $cur.warp = $traceWarp
+      $cur.health = 'up'
+      $cur.verifiedAt = (Get-Date).ToString('o')
+      Save-Slot $cur
+      if ($drift) { Refresh-ClaimIp $n }
+      $savedPid = [int]$cur.pid; $savedTicks = [long]$cur.pidStart; $savedIp = [string]$cur.ip
+    } finally { $lk.Dispose() }
     if ($VerifyProbe -gt 0) {
       Start-Sleep -Seconds 1
-      $m2 = Measure-Slot $s 8
-      if ($m2.ok -and $m2.trace.ip -ne $s.ip) {
-        $s.health = 'degraded'
-        Save-Slot $s
-        $bad = $true
-        Write-Host ('slot ' + $n + ': ip moved during probe (' + $s.ip + ' -> ' + $m2.trace.ip + ')')
+      $m2 = Measure-Slot (Get-Slot $n) 8
+      if ($m2.ok -and [string]$m2.trace.ip -ne $savedIp) {
+        $lk2 = Lock-Slot $n 5000
+        if ($lk2) {
+          try {
+            $cur2 = Get-Slot $n
+            if ([int]$cur2.pid -eq $savedPid -and [long]$cur2.pidStart -eq $savedTicks -and [string]$cur2.ip -eq $savedIp) {
+              $cur2.health = 'degraded'
+              Save-Slot $cur2
+              $bad = $true
+              Write-Host ('slot ' + $n + ': ip moved during probe (' + $savedIp + ' -> ' + [string]$m2.trace.ip + ')')
+            }
+          } finally { $lk2.Dispose() }
+        }
         continue
       }
     }
-    Write-Host ('slot ' + $n + ': ip=' + $s.ip + ' warp=' + $s.warp + ' colo=' + $s.colo)
+    Write-Host ('slot ' + $n + ': ip=' + $savedIp + ' warp=' + $traceWarp + ' colo=' + $traceColo)
   }
   $slots = @(Get-AllSlots)
   $seen = @{}
   foreach ($s in @($slots | Sort-Object slot)) {
     if ($s.health -eq 'up' -and $s.ip) {
-      if ($seen.ContainsKey((UniqKey ([string]$s.ip)))) {
-        $s.health = 'degraded'
-        Save-Slot $s
-        $bad = $true
-        Write-Host ('slot ' + $s.slot + ': duplicate ip ' + $s.ip)
-      } else { $seen[(UniqKey ([string]$s.ip))] = [int]$s.slot }
+      $key = UniqKey ([string]$s.ip)
+      if ($seen.ContainsKey($key)) {
+        $nDup = [int]$s.slot
+        $lkDup = Lock-Slot $nDup 5000
+        if (-not $lkDup) { continue }
+        try {
+          $curDup = Get-Slot $nDup
+          if ($curDup.health -eq 'up' -and $curDup.ip -and (UniqKey ([string]$curDup.ip)) -eq $key) {
+            $curDup.health = 'degraded'
+            Save-Slot $curDup
+            $bad = $true
+            Write-Host ('slot ' + $nDup + ': duplicate ip ' + $curDup.ip)
+          }
+        } finally { $lkDup.Dispose() }
+      } else { $seen[$key] = [int]$s.slot }
     }
   }
   $slots = @(Get-AllSlots)
@@ -2427,7 +2909,7 @@ function Invoke-Down {
   # A full down must signal the daemon to exit, otherwise it resurrects the slots within
   # WPOOL_HEALTH_SEC. A partial (-Slot) down must NOT write the flag: other slots stay up.
   if ($Slot -le 0) {
-    try { [IO.File]::WriteAllText($stopFlag, (Get-Date).ToString('o') + "`r`n", (New-Object Text.UTF8Encoding($false))) }
+    try { Write-FileAtomic $stopFlag ((Get-Date).ToString('o') + "`r`n") }
     catch { Write-Event 'stop-flag-error' @{ error = $_.Exception.Message } }
   }
   foreach ($n in $nums) {
@@ -2467,11 +2949,17 @@ function Invoke-DaemonDedupe {
     if ($nums.Count -le 1) { continue }
     foreach ($n in @($nums | Select-Object -Skip 1)) {
       if (Test-Path -LiteralPath $stopFlag) { return }
+      if (-not (Test-SelfRotateDue $n)) { continue }
       $lk = Lock-Slot $n 2000
       if (-not $lk) { continue }
       try {
+        Set-SelfRotateDue $n
+        $cur = Get-Slot $n
+        if ($cur.health -notin @('up', 'degraded') -or -not $cur.ip) { continue }
+        if (-not (Test-SlotProcess $cur)) { continue }
+        if ((UniqKey ([string]$cur.ip)) -ne $ip) { continue }
         Write-Event 'collision' @{ slot = $n; ip = $ip; keeps = [int]$nums[0] }
-        $r = Rotate-Slot $n -ForceIdentity -MaxIdentity 1 -WaitSec 25
+        $r = Rotate-SlotLocked $n -ForceIdentity -MaxIdentity 1 -WaitSec 25
         $rotated += $n
         if (-not $r.ok) { Write-Event 'dedupe-failed' @{ slot = $n; ip = $ip } }
       } catch {
@@ -2505,8 +2993,13 @@ function Invoke-DaemonDedupe {
       $lk = Lock-Slot $n 2000
       if (-not $lk) { continue }
       try {
+        Set-SelfRotateDue $n
+        $cur = Get-Slot $n
+        if ($cur.health -ne 'up' -or -not $cur.ip) { continue }
+        if (Test-SlotInUse $cur) { continue }
+        if ((DedupeKey ([string]$cur.ip)) -ne $fam) { continue }
         Write-Event 'family-collision' @{ slot = $n; family = $fam; keeps = [int]$keep[0].slot }
-        $r = Rotate-Slot $n -MaxIdentity 1 -WaitSec 20 -AvoidFamilies @(@($byFam.Keys) | Where-Object { $_ })
+        $r = Rotate-SlotLocked $n -MaxIdentity 1 -WaitSec 20 -AvoidFamilies @(@($byFam.Keys) | Where-Object { $_ })
         if (-not $r.ok) { Write-Event 'family-dedupe-failed' @{ slot = $n; family = $fam } }
       } catch {
         Write-Event 'daemon-error' @{ slot = $n; error = $_.Exception.Message }
@@ -2524,7 +3017,7 @@ function Invoke-ReplaceBurned {
     if ($Count -ge 1 -and $n -gt $Count) { continue }
     if ($s.health -ne 'up' -or -not $s.ip) { continue }
     if (Test-SlotInUse $s) { continue }
-    $selfBurned = (@(Get-BurnedIps $s) -contains [string]$s.ip)
+    $selfBurned = Test-IpBurnedInSlot $s ([string]$s.ip)
     if (-not $selfBurned -and -not (Test-FamilyBad ([string]$s.ip))) { continue }
     # A slot left behind by a swap (its exit in its own burned[]) is due at once (no earlier try);
     # a failed rotation keeps the stale exit, so the 10 min cooldown applies to both cases.
@@ -2532,10 +3025,16 @@ function Invoke-ReplaceBurned {
     $lk = Lock-Slot $n 2000
     if (-not $lk) { continue }
     try {
-      $fam = Get-Family ([string]$s.ip)
-      Write-Event 'burned-replace' @{ slot = $n; ip = [string]$s.ip; family = $fam }
+      $cur = Get-Slot $n
+      if ($cur.health -ne 'up' -or -not $cur.ip) { continue }
+      if (Test-SlotInUse $cur) { continue }
+      $selfBurned2 = Test-IpBurnedInSlot $cur ([string]$cur.ip)
+      if (-not $selfBurned2 -and -not (Test-FamilyBad ([string]$cur.ip))) { continue }
+      Set-SelfRotateDue $n
+      $fam = Get-Family ([string]$cur.ip)
+      Write-Event 'burned-replace' @{ slot = $n; ip = [string]$cur.ip; family = $fam }
       $taken = @(Get-AllSlots | Where-Object { [int]$_.slot -ne $n -and $_.health -eq 'up' -and $_.ip } | ForEach-Object { DedupeKey ([string]$_.ip) })
-      $r = Rotate-Slot $n -MaxIdentity 2 -WaitSec 20 -AvoidFamilies $taken
+      $r = Rotate-SlotLocked $n -MaxIdentity 2 -WaitSec 20 -AvoidFamilies $taken
       if (-not $r.ok) { Write-Event 'burned-replace-failed' @{ slot = $n; family = $fam } }
     } catch {
       Write-Event 'daemon-error' @{ slot = $n; error = $_.Exception.Message }
@@ -2558,19 +3057,29 @@ function Update-HealthParallel {
       $batch = @($due[$i..([Math]::Min($i + $par - 1, $due.Count - 1))])
       $procs = @()
       foreach ($n in $batch) {
-        $cmd = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action verify -Slot ' + [string]$n + ' -State "' + $State + '"'
+        $cmd = Get-PoolChildArgs 'verify' $n
         try { $procs += Start-Process -FilePath $px -ArgumentList $cmd -WindowStyle Hidden -PassThru } catch { }
       }
       foreach ($p in $procs) { try { [void]$p.WaitForExit(30000) } catch { } }
     }
   } elseif ($due.Count) {
     foreach ($n in $due) {
-      $s = Get-Slot $n
-      $m = Measure-Slot $s 8
-      if ($m.ok) {
-        $s.ip = [string]$m.trace.ip; $s.colo = [string]$m.trace.colo; $s.warp = [string]$m.trace.warp
-        $s.health = 'up'; $s.verifiedAt = (Get-Date).ToString('o'); Save-Slot $s
-      }
+      $s0 = Get-Slot $n
+      $m = Measure-Slot $s0 8
+      if (-not $m.ok) { continue }
+      $lk = Lock-Slot $n 5000
+      if (-not $lk) { continue }
+      try {
+        $cur = Get-Slot $n
+        if ([int]$cur.pid -ne [int]$s0.pid -or [long]$cur.pidStart -ne [long]$s0.pidStart) { continue }
+        $ip0 = [string]$cur.ip
+        $newIp = [string]$m.trace.ip
+        $drift = ($ip0 -and $ip0 -ne $newIp)
+        if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = $ip0; after = $newIp; by = 'health' } }
+        $cur.ip = $newIp; $cur.colo = [string]$m.trace.colo; $cur.warp = [string]$m.trace.warp
+        $cur.health = 'up'; $cur.verifiedAt = (Get-Date).ToString('o'); Save-Slot $cur
+        if ($drift) { Refresh-ClaimIp $n }
+      } finally { $lk.Dispose() }
     }
   }
   return @($nums | Where-Object { -not (Test-SlotVerified $_) })
@@ -2615,16 +3124,29 @@ function Invoke-Daemon {
         if ($Count -ge 1 -and $n -gt $Count) { continue }
         # v1.12: the parallel probe above already verified this one inside HealthSec.
         if ($stale -notcontains $n) { $fails[$n] = 0; continue }
-        # Same slot lock as claim/rotate: a rotate in progress is never raced by a restart.
-        $lk = Lock-Slot $n 2000
-        if (-not $lk) { continue }
-        try {
-          $s = Get-Slot $n
-          $m = Measure-Slot $s 8
-          if ($m.ok) {
+        # Measure outside the slot lock; the state is revalidated under the lock before saving.
+        $s0 = Get-Slot $n
+        $pid0 = [int]$s0.pid; $ticks0 = [long]$s0.pidStart
+        $m = Measure-Slot $s0 8
+        $alive = $null
+        if (-not $m.ok) {
+          $alive = Test-SlotProcess $s0
+          # Confirm at once instead of waiting a whole HealthSec: a stalled slot left the instance
+          # using it hanging for up to two cycles (~1 min) before the rebuild, then ECONNRESET.
+          if ($alive -and $m.reason -eq 'no trace') {
+            Start-Sleep -Seconds 3
+            $m = Measure-Slot $s0 8
+          }
+        }
+        if ($m.ok) {
+          $lk = Lock-Slot $n 5000
+          if (-not $lk) { continue }
+          try {
+            $s = Get-Slot $n
+            if ([int]$s.pid -ne $pid0 -or [long]$s.pidStart -ne $ticks0) { continue }
             # Measured: the WARP IPv6 exit of a live tunnel moves by itself (same process, new IP
             # after a rekey). The claim and egress.json follow it so they never show a stale exit.
-            $drift = ($s.ip -and [string]$s.ip -ne [string]$m.trace.ip)
+            $drift = ([string]$s.ip -and [string]$s.ip -ne [string]$m.trace.ip)
             if ($drift) { Write-Event 'ip-drift' @{ slot = $n; before = [string]$s.ip; after = [string]$m.trace.ip } }
             $s.ip = [string]$m.trace.ip
             $s.colo = [string]$m.trace.colo
@@ -2634,29 +3156,25 @@ function Invoke-Daemon {
             Save-Slot $s
             if ($drift) { Refresh-ClaimIp $n }
             $fails[$n] = 0
-            continue
-          }
-          $alive = Test-SlotProcess $s
-          # Confirm at once instead of waiting a whole HealthSec: a stalled slot left the instance
-          # using it hanging for up to two cycles (~1 min) before the rebuild, then ECONNRESET.
-          if ($alive -and $m.reason -eq 'no trace') {
-            Start-Sleep -Seconds 3
-            $m2 = Measure-Slot $s 8
-            if ($m2.ok) {
-              $s.ip = [string]$m2.trace.ip; $s.colo = [string]$m2.trace.colo; $s.warp = [string]$m2.trace.warp
-              $s.health = 'up'; $s.verifiedAt = (Get-Date).ToString('o'); Save-Slot $s
-              $fails[$n] = 0
-              continue
-            }
-            $m = $m2
-            $fails[$n] = [int]$fails[$n] + 1
-          }
+          } finally { $lk.Dispose() }
+          continue
+        }
+        # Decide under the slot lock, then rebuild outside it: Start-Slot probes the network and
+        # takes the slot lock for its own short sections.
+        $reasonM = [string]$m.reason
+        $doRestart = $false
+        $lk = Lock-Slot $n 5000
+        if (-not $lk) { continue }
+        try {
+          $s = Get-Slot $n
+          if ([int]$s.pid -ne $pid0 -or [long]$s.pidStart -ne $ticks0) { continue }
+          # One count per failed cycle, including a failed confirmation retry (it used to be two).
           $fails[$n] = [int]$fails[$n] + 1
           # A restart gives the slot a new exit IP under whoever is using it, so one lost trace on a
           # live tunnel only marks it degraded; the second consecutive failure rebuilds it. The
           # rebuild is what clears a stalled UDP path (handshake sent, never answered): wireproxy
           # keeps retrying from the same source port forever, a new process gets a new one.
-          $hard = (-not $alive) -or ($m.reason -eq 'warp off') -or ($m.reason -eq 'port closed') -or ($m.reason -eq 'ipv4 egress')
+          $hard = (-not $alive) -or ($reasonM -eq 'warp off') -or ($reasonM -eq 'port closed') -or ($reasonM -eq 'ipv4 egress')
           if (-not $hard -and $fails[$n] -lt 2) {
             $s.health = 'degraded'
             Save-Slot $s
@@ -2669,7 +3187,11 @@ function Invoke-Daemon {
             Save-Slot $s
             continue
           }
-          Write-Event 'daemon-restart' @{ slot = $n; reason = $m.reason; fails = [int]$fails[$n] }
+          $doRestart = $true
+        } finally { $lk.Dispose() }
+        if (-not $doRestart) { continue }
+        try {
+          Write-Event 'daemon-restart' @{ slot = $n; reason = $reasonM; fails = [int]$fails[$n] }
           # Rebuilt on the next WARP endpoint: the stalled one is not answering this identity.
           # v1.9.1: a rebuild avoids burned families too (27/11 09:57: a rebuilt free slot came back on
           # 36a8::39c). If only a burned exit answers, the slot still comes back (a stale exit beats a
@@ -2682,11 +3204,15 @@ function Invoke-Daemon {
             $r = Start-Slot $n -NewIdentity -NextEndpoint -WaitSec 30 -AvoidBadFamily
             if (-not $r.ok -and $r.reason -eq 'burned family') { $r = Start-Slot $n -NewIdentity -NextEndpoint -WaitSec 30 }
           }
-          if ($r.ok) { $fails[$n] = 0; Refresh-ClaimIp $n }
-          else { Write-Event 'daemon-restart-failed' @{ slot = $n; reason = $r.reason } }
+          if ($r.ok) {
+            $lk2 = Lock-Slot $n 5000
+            if ($lk2) {
+              try { $fails[$n] = 0; Refresh-ClaimIp $n } finally { $lk2.Dispose() }
+            }
+          } else { Write-Event 'daemon-restart-failed' @{ slot = $n; reason = $r.reason } }
         } catch {
           Write-Event 'daemon-error' @{ slot = $n; error = $_.Exception.Message }
-        } finally { $lk.Dispose() }
+        }
       }
       Invoke-ReplaceBurned
       Invoke-DaemonDedupe
@@ -2706,13 +3232,13 @@ function Invoke-Daemon {
       $sigFile = Join-Path $poolDir 'dashboard.sig'
       $dashFile = Join-Path $poolDir 'dashboard.html'
       $lastSig = ''
-      try { if (Test-Path -LiteralPath $sigFile) { $lastSig = [IO.File]::ReadAllText($sigFile) } } catch { }
+      try { $rawSig = Read-FileText $sigFile 1000; if ($null -ne $rawSig) { $lastSig = $rawSig } } catch { }
       $dashOld = $true
       try { $dashOld = (-not (Test-Path -LiteralPath $dashFile)) -or ((Get-Date) - (Get-Item -LiteralPath $dashFile).LastWriteTime).TotalMinutes -ge 10 } catch { }
       if ($sig -ne $lastSig -or $dashOld) {
         try {
           Write-Dashboard | Out-Null
-          [IO.File]::WriteAllText($sigFile, $sig, (New-Object Text.UTF8Encoding($false)))
+          Write-FileAtomic $sigFile $sig
         } catch { Write-Event 'dashboard-error' @{ error = $_.Exception.Message } }
       }
       Limit-PoolLogs
@@ -2730,7 +3256,7 @@ function Invoke-Daemon {
     if ($lock) { try { $lock.Dispose() } catch { } }
     if ($script:daemonReload) {
       # The lock is free now: the new copy of the script takes over as the daemon.
-      try { Ensure-Detached; $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'; $null = [OpenInfinite.Detached]::Start($ps, ('-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action daemon -State "' + $State + '" -HealthSec ' + $HealthSec), $State) } catch { Write-Event 'daemon-reload-failed' @{ error = $_.Exception.Message } }
+      try { Ensure-Detached; $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'; $null = [OpenInfinite.Detached]::Start($ps, (Get-PoolChildArgs 'daemon' 0 'daemon'), $State) } catch { Write-Event 'daemon-reload-failed' @{ error = $_.Exception.Message } }
     }
   }
 }
@@ -2744,20 +3270,28 @@ function Invoke-Reap {
   #   'renewedAt' (or 'at') older than LeaseMin minutes.
   # v1.0 reaped on 'at' alone, and 'at' is kept on re-claim, so every live claim was dropped
   # after LeaseMin minutes and a second window could take the same slot and the same IP.
+  # Every decision is revalidated under the slot lock and claim/egress files are removed only
+  # while the claim still names that slot and is still expired.
   $released = 0
-  $now = Get-Date
   $handled = @{}
   $claimFiles = @()
   if (Test-Path -LiteralPath $claimsDir) { $claimFiles = @(Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File -ErrorAction SilentlyContinue) }
   foreach ($cf in $claimFiles) {
-    $c = Read-Json $cf.FullName
-    if (-not $c -or -not $c.slot) {
-      Remove-Item -LiteralPath $cf.FullName -Force -ErrorAction SilentlyContinue
+    $raw = $null
+    try { $raw = Read-FileText $cf.FullName 1000 } catch { }
+    $c = $null
+    if ($raw -and $raw.Trim()) { try { $c = $raw | ConvertFrom-Json } catch { $c = $null } }
+    if (-not $c -or -not $c.PSObject.Properties['slot'] -or -not $c.slot) {
+      # Malformed claim: remove only if the same bad content is still there (never a fresh claim
+      # an atomic writer just replaced it with).
+      try {
+        $raw2 = Read-FileText $cf.FullName 1000
+        if ($null -ne $raw2 -and $raw2 -eq $raw) { Remove-Item -LiteralPath $cf.FullName -Force -ErrorAction SilentlyContinue }
+      } catch { }
       continue
     }
     $n = [int]$c.slot
     $handled[$n] = $true
-    $s = Get-Slot $n
     $expired = $false
     $reason = 'lease'
     $alive = $null
@@ -2767,21 +3301,46 @@ function Invoke-Reap {
     elseif ($LeaseMin -gt 0) {
       $stamp = [string]$c.at
       if ($c.PSObject.Properties['renewedAt'] -and $c.renewedAt) { $stamp = [string]$c.renewedAt }
-      if ($stamp) { try { if (($now - [DateTime]::Parse($stamp)).TotalMinutes -gt $LeaseMin) { $expired = $true } } catch { } }
+      if ($stamp) { try { if (((Get-Date) - [DateTime]::Parse($stamp)).TotalMinutes -gt $LeaseMin) { $expired = $true } } catch { } }
     }
-    if ($expired) {
-      $lock = Lock-Slot $n 2000
-      if ($lock) {
-        try {
-          $s = Get-Slot $n
-          if ($s.owner -and $s.owner.instance -eq $c.instance) { $s.owner = $null; Add-UsedExit $s; Save-Slot $s }
-        } finally { $lock.Dispose() }
+    if (-not $expired) { continue }
+    $lock = Lock-Slot $n 2000
+    if (-not $lock) { continue }
+    $didReap = $false; $reasonNow = $reason
+    try {
+      $cNow = Read-Json $cf.FullName
+      if (-not $cNow -or -not $cNow.PSObject.Properties['slot'] -or [int]$cNow.slot -ne $n) { continue }
+      if ([string]$cNow.instance -ne [string]$c.instance) { continue }
+      $nowIn = Get-Date
+      $aliveN = $null
+      if ($cNow.PSObject.Properties['owner']) { $aliveN = Test-OwnerAlive $cNow.owner }
+      if ($aliveN -eq $true) { continue }
+      $expN = ($aliveN -eq $false)
+      $reasonNow = $(if ($aliveN -eq $false) { 'owner-gone' } else { 'lease' })
+      if (-not $expN -and $LeaseMin -gt 0) {
+        $stampN = [string]$cNow.at
+        if ($cNow.PSObject.Properties['renewedAt'] -and $cNow.renewedAt) { $stampN = [string]$cNow.renewedAt }
+        if ($stampN) { try { if (($nowIn - [DateTime]::Parse($stampN)).TotalMinutes -gt $LeaseMin) { $expN = $true } } catch { } }
+      }
+      if (-not $expN) { continue }
+      $s = Get-Slot $n
+      if ($s.owner -and $s.owner.instance -eq $cNow.instance) {
+        $s.owner = $null
+        Add-UsedExit $s
+        Save-Slot $s
       }
       Remove-Item -LiteralPath $cf.FullName -Force -ErrorAction SilentlyContinue
-      if ($c.instance) { Remove-Item -LiteralPath (Instance-EgressPath ([string]$c.instance)) -Force -ErrorAction SilentlyContinue }
+      if ($cNow.instance) {
+        $egPath = Instance-EgressPath ([string]$cNow.instance)
+        $eg = Read-Json $egPath
+        if ($eg -and $eg.PSObject.Properties['slot'] -and [int]$eg.slot -eq $n) {
+          Remove-Item -LiteralPath $egPath -Force -ErrorAction SilentlyContinue
+        }
+      }
       $released++
-      Write-Event 'reap' @{ instance = [string]$c.instance; slot = $n; reason = $reason }
-    }
+      $didReap = $true
+    } finally { $lock.Dispose() }
+    if ($didReap) { Write-Event 'reap' @{ instance = [string]$c.instance; slot = $n; reason = $reasonNow } }
   }
   foreach ($n in @(Get-SlotNumbers)) {
     if ($handled.ContainsKey($n)) { continue }
@@ -2794,19 +3353,33 @@ function Invoke-Reap {
     if ($null -eq $alive -and $LeaseMin -gt 0) {
       $stamp = [string]$s.owner.at
       if ($s.owner.PSObject.Properties['renewedAt'] -and $s.owner.renewedAt) { $stamp = [string]$s.owner.renewedAt }
-      if ($stamp) { try { if (($now - [DateTime]::Parse($stamp)).TotalMinutes -gt $LeaseMin) { $expired = $true } } catch { } }
+      if ($stamp) { try { if (((Get-Date) - [DateTime]::Parse($stamp)).TotalMinutes -gt $LeaseMin) { $expired = $true } } catch { } }
     }
-    if ($expired) {
-      $lock = Lock-Slot $n 2000
-      if ($lock) {
-        try {
-          $s = Get-Slot $n
-          if ($s.owner -and $s.owner.instance) { $s.owner = $null; Save-Slot $s }
-        } finally { $lock.Dispose() }
+    if (-not $expired) { continue }
+    $lock = Lock-Slot $n 2000
+    if (-not $lock) { continue }
+    $didRel = $false; $instNow = ''
+    try {
+      $cur = Get-Slot $n
+      if (-not $cur.owner -or -not $cur.owner.instance) { continue }
+      $nowIn = Get-Date
+      $aliveN = Test-OwnerAlive $cur.owner
+      if ($aliveN -eq $true) { continue }
+      $expN = ($aliveN -eq $false)
+      if ($null -eq $aliveN -and $LeaseMin -gt 0) {
+        $stampN = [string]$cur.owner.at
+        if ($cur.owner.PSObject.Properties['renewedAt'] -and $cur.owner.renewedAt) { $stampN = [string]$cur.owner.renewedAt }
+        if ($stampN) { try { if (($nowIn - [DateTime]::Parse($stampN)).TotalMinutes -gt $LeaseMin) { $expN = $true } } catch { } }
       }
+      if (-not $expN) { continue }
+      $instNow = [string]$cur.owner.instance
+      $cur.owner = $null
+      Add-UsedExit $cur
+      Save-Slot $cur
       $released++
-      Write-Event 'reap' @{ instance = ''; slot = $n; reason = 'lease' }
-    }
+      $didRel = $true
+    } finally { $lock.Dispose() }
+    if ($didRel) { Write-Event 'reap' @{ instance = $instNow; slot = $n; reason = 'lease' } }
   }
   Write-Host ('reaped ' + $released + ' claim(s)')
   return 0
@@ -2822,18 +3395,30 @@ function Invoke-Grow {
     $n = [int]$Count + 1
     if ($n -gt $Max) { Write-Host ('pool is at WPOOL_MAX (' + $Max + ')'); Write-Event 'grow-refused' @{ count = [int]$Count; max = $Max }; return 8 }
     if (($PortBase + $n) -gt 65535) { Write-Host 'bad PortBase/Count'; return 1 }
-    $Count = $n
-    Write-Json $poolConfigFile ([ordered]@{ portBase = [int]$PortBase; count = [int]$Count; writtenAt = (Get-Date).ToString('o') })
     Ensure-Bins | Out-Null
+    # Start-Slot locks the slot for its own short sections; holding another slot lock here would
+    # keep it held across the health wait (the lock token is reentrant in this process).
     $ok = $false
-    $lk = Lock-Slot $n 30000
-    if ($lk) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+      $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
+      if ($r.ok) { $ok = $true; break }
+    }
+    # Persist the new count only after the slot actually came up. A failed grow leaves
+    # pool-config.json (and Count) pointing at the slots that were already configured.
+    if ($ok) {
+      $cfgExisted = Test-Path -LiteralPath $poolConfigFile
+      $cfgPrev = $null
+      if ($cfgExisted) { try { $cfgPrev = Read-FileText $poolConfigFile 1000 } catch { } }
+      $Count = $n
       try {
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-          $r = Start-Slot $n -NewIdentity:($attempt -ge 3) -NextEndpoint:($attempt -ge 2) -WaitSec 25
-          if ($r.ok) { $ok = $true; break }
-        }
-      } finally { $lk.Dispose() }
+        Write-Json $poolConfigFile ([ordered]@{ portBase = [int]$PortBase; count = [int]$Count; writtenAt = (Get-Date).ToString('o') })
+      } catch {
+        $errMsg = $_.Exception.Message
+        try { if ($cfgExisted -and $null -ne $cfgPrev) { Write-FileAtomic $poolConfigFile ([string]$cfgPrev) } } catch { }
+        $Count = $n - 1
+        $ok = $false
+        Write-Event 'grow-config-failed' @{ slot = $n; error = $errMsg }
+      }
     }
     Write-Event 'grow' @{ slot = $n; ok = $ok; max = $Max }
     $slots = @(Get-AllSlots)
@@ -2855,7 +3440,7 @@ function Invoke-Boot {
   try {
     $rc = 1
     try { $res = @(Invoke-Up); $rc = [int]$res[-1] } catch { $rc = 1; Write-Event 'error' @{ action = 'boot-up'; error = $_.Exception.Message } }
-    try { [IO.File]::WriteAllText((Join-Path $poolDir 'up.rc'), [string]$rc) } catch { }
+    try { Write-FileAtomic (Join-Path $poolDir 'up.rc') ([string]$rc) } catch { }
     if (@(0, 2, 3) -contains $rc) { return (Invoke-Daemon) }
     return $rc
   } finally { if ($h) { $h.Dispose() } }
@@ -2866,12 +3451,7 @@ function Invoke-Spawn {
   Ensure-Dirs
   Ensure-Detached
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  $a = '-NoProfile -ExecutionPolicy Bypass -File "' + $SelfPath + '" -Action ' + $Then + ' -State "' + $State + '" -HealthSec ' + $HealthSec
-  if ($Then -eq 'boot') {
-    $a += ' -Count ' + $Count + ' -PortBase ' + $PortBase + ' -DedupeTries ' + $DedupeTries + ' -LeaseMin ' + $LeaseMin + ' -BurnedTtlHours ' + $BurnedTtlHours
-  }
-  if ($Force) { $a += ' -Force' }
-  if ($AllowWarpTunnel) { $a += ' -AllowWarpTunnel' }
+  $a = Get-PoolChildArgs $Then 0 $Then
   $newPid = [OpenInfinite.Detached]::Start($ps, $a, $State)
   Write-Event 'spawn' @{ then = $Then; pid = $newPid }
   Write-Host ('spawned ' + $Then + ' pid ' + $newPid)
@@ -2941,7 +3521,10 @@ function Invoke-Stats {
   try { $exSt = Test-PoolExhausted } catch { }
   if ($exSt) {
     $exNf = '-'; if ([string]$exSt.nextFreeAt) { $exNf = [string]$exSt.nextFreeAt }
-    Write-Host ('pool exhaustion: exhausted=' + [string]([bool]$exSt.exhausted) + ' free /64=' + [int]$exSt.available + ' nextFreeAt=' + $exNf + ' horizonMin=' + [int]$ExhaustHorizonMin)
+    $exAvailSt = 0
+    if ($exSt.PSObject.Properties['available64']) { $exAvailSt = [int]$exSt.available64 }
+    elseif ($exSt.PSObject.Properties['available']) { $exAvailSt = [int]$exSt.available }
+    Write-Host ('pool diagnostics: free /64=' + $exAvailSt + ' nextFreeAt=' + $exNf + ' (exhaustion gate: rotate-dry, horizonMin=' + [int]$ExhaustHorizonMin + ')')
   }
   $quickTotal = @($rows | Where-Object { [int]$_.livedSec -ge 0 -and [int]$_.livedSec -lt $quick }).Count
   $sharedQuick = @($byPrefix | Where-Object { $_.QuickRepeats -ge 2 }).Count
@@ -3078,8 +3661,17 @@ function Invoke-Diagnose {
   try { $exD = Test-PoolExhausted } catch { }
   if ($exD) {
     $exDnf = 'none'; if ([string]$exD.nextFreeAt) { $exDnf = [string]$exD.nextFreeAt }
+    $exDavail = 0
+    if ($exD.PSObject.Properties['available64']) { $exDavail = [int]$exD.available64 }
+    elseif ($exD.PSObject.Properties['available']) { $exDavail = [int]$exD.available }
+    $dryD = $null
+    try { $dryD = Test-RotateDry } catch { $dryD = $null }
+    $dryTxt = 'n/a'
+    if ($dryD) {
+      $dryTxt = $(if ([bool]$dryD.dry) { 'dry' } else { 'not dry' }) + ' (' + [int]$dryD.tries + ' tries, fresh=' + [int]$dryD.fresh + ' in ' + [int]$dryD.windowMin + ' min)'
+    }
     Write-Host ''
-    Write-Host ('VERDICT (exhaustion): exhausted=' + $(if ([bool]$exD.exhausted) { 'yes' } else { 'no' }) + '; free /64: ' + [int]$exD.available + '; nextFreeAt: ' + $exDnf + '; horizon: ' + [int]$ExhaustHorizonMin + ' min.')
+    Write-Host ('VERDICT (pool diagnostics): free /64=' + $exDavail + '; nextFreeAt: ' + $exDnf + '; rotation gate: ' + $dryTxt + '; horizon: ' + [int]$ExhaustHorizonMin + ' min.')
   }
   return 0
 }
@@ -3192,7 +3784,7 @@ function Write-Dashboard {
     $ip = [string]$s.ip
     $fam = Get-Family $ip
     $bad = ($ip -and (Test-FamilyBad $ip))
-    $selfB = ($ip -and @(Get-BurnedIps $s) -contains $ip)
+    $selfB = ($ip -and (Test-IpBurnedInSlot $s $ip))
     $score = ''
     if ($ip) { $score = [string](Get-FamilyScore $ip $fams) }
     $owner = '-'
@@ -3360,7 +3952,7 @@ th{font-size:12px;color:var(--mut);font-weight:600}tr:last-child td{border-botto
   [void]$sb.Append('<h2>Eventos</h2><div class="card"><table><tr><th>H&aacute;</th><th>Evento</th><th>Detalhes</th></tr>' + $rowsE.ToString() + '</table></div>')
   [void]$sb.Append('</main></body></html>')
   $path = Join-Path $poolDir 'dashboard.html'
-  [IO.File]::WriteAllText($path, $sb.ToString(), (New-Object Text.UTF8Encoding($false)))
+  Write-FileAtomic $path $sb.ToString()
   return $path
 }
 function Invoke-Dashboard {
@@ -3377,18 +3969,38 @@ function Invoke-Dashboard {
 # overwritten) and the newest KeepLines stay, so 'stats', the dashboard and the family seeding
 # still see recent history. Checked by the daemon once per cycle and by 'tidy'.
 function Limit-LogFile([string]$path, [int]$maxKB, [int]$keepLines) {
+  $lk = $null
+  $trimmed = $false
+  $movedN = 0
   try {
     if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $lk = Lock-File ($path + '.lock') 3000
+    if (-not $lk) { return $false }
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
     if ((Get-Item -LiteralPath $path).Length -le ($maxKB * 1024)) { return $false }
-    $all = [IO.File]::ReadAllLines($path)
+    $all = @(Read-LinesShared $path 0 1000)
     if ($all.Count -le $keepLines) { return $false }
     $cut = $all.Count - $keepLines
-    $enc = New-Object Text.UTF8Encoding($false)
-    [IO.File]::WriteAllLines($path + '.1', [string[]]($all[0..($cut - 1)]), $enc)
-    [IO.File]::WriteAllLines($path, [string[]]($all[$cut..($all.Count - 1)]), $enc)
-    Write-Event 'log-trimmed' @{ file = (Split-Path -Leaf $path); moved = $cut; kept = $keepLines }
+    $moved = @($all[0..($cut - 1)])
+    $kept = @($all[$cut..($all.Count - 1)])
+    # One generation: <file>.1 is overwritten (never appended), and both files are replaced
+    # atomically so a concurrent reader never sees a half-written log.
+    Write-FileAtomic ($path + '.1') ((@($moved) -join "`r`n") + "`r`n")
+    Write-FileAtomic $path ((@($kept) -join "`r`n") + "`r`n")
+    $trimmed = $true
+    $movedN = $cut
+  } catch {
+    return $false
+  } finally {
+    if ($lk) { try { $lk.Dispose() } catch { } }
+  }
+  if ($trimmed) {
+    # Emitted after the log lock is released: trimming recovery-events.jsonl must not append to
+    # the same file while still holding its leaf lock.
+    try { Write-Event 'log-trimmed' @{ file = (Split-Path -Leaf $path); moved = $movedN; kept = $keepLines } } catch { }
     return $true
-  } catch { return $false }
+  }
+  return $false
 }
 function Limit-PoolLogs {
   Limit-LogFile $eventsFile 2048 5000 | Out-Null

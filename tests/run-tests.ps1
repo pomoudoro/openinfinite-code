@@ -456,7 +456,7 @@ Check 'Schema expoe WPOOL_ROTATE_DRY_TRIES (int 4, faixa 1 20)' ($launcherText.C
 
 # ---- 16. escala para 24 slots (warp-pool 1.12) --------------------------------------------------
 Write-Host 'escala 24'
-Check 'versao do pool 1.13' ($ScriptVersion -eq '1.13') $ScriptVersion
+Check 'versao do pool 1.16' ($ScriptVersion -eq '1.16') $ScriptVersion
 # v1.13: 'up' le o numero de slots do config, nao do pool-config.json de uma subida antiga.
 Check 'up le o count do config, nao do pool-config antigo' ((Get-Content -LiteralPath $poolScript -Raw) -match "@\('up', 'boot'\) -notcontains .Action")
 # Quota = /64 distintas, nao processos.
@@ -480,7 +480,7 @@ $s = Get-Slot 1; $s.health = 'up'; Save-Slot $s
 Write-PoolStatus @(Get-AllSlots)
 $pst = Get-Content -LiteralPath (Join-Path $poolDir 'pool-status.json') -Raw | ConvertFrom-Json
 Check 'pool-status publica quotaSlots' ([int]$pst.quotaSlots -eq 2 -and [int]$pst.distinct -eq 2) ('quotaSlots=' + $pst.quotaSlots + ' distinct=' + $pst.distinct)
-Check 'pool-status publica o teto e a versao' ([int]$pst.max -eq 8 -and [string]$pst.version -eq '1.13') ('max=' + $pst.max + ' v=' + $pst.version)
+Check 'pool-status publica o teto e a versao' ([int]$pst.max -eq 8 -and [string]$pst.version -eq '1.16') ('max=' + $pst.max + ' v=' + $pst.version)
 # ritmo de registro: 8 por minuto, sem dormir no teste
 $now = Get-Date
 $stamps = @()
@@ -507,7 +507,7 @@ Check 'dispatcher limita workers as /64 vivas' ($disp -match 'PoolQuota' -and $d
 $poolSrc = [IO.File]::ReadAllText($poolScript)
 Check 'acao start existe no ValidateSet' ($poolSrc -match "'boot','start','spawn'")
 Check 'start roda o slot isolado' ($poolSrc -match 'Invoke-StartOne \}')
-Check 'Start-SlotFull pega o lock do slot' ($poolSrc -match '(?m)^function Start-SlotFull\(\[int\]\$n\) \{[\s\S]{0,200}?Lock-Slot \$n')
+Check 'Start-SlotFull pega o lock do slot' ($poolSrc -match '(?m)^function Start-SlotFull\(\[int\]\$n\) \{[\s\S]{0,1200}?Lock-Slot \$n')
 Check 'up sobe em ondas de WPOOL_BOOT_PARALLEL' ($poolSrc -match "WPOOL_BOOT_PARALLEL' 4")
 Check 'onda espera os filhos antes do proximo lote' ($poolSrc -match 'WaitForExit\(300000\)')
 Check 'teto acompanha o COUNT pedido' ($poolSrc -match 'if \(\$Max -lt \$Count\) \{ \$Max = \[Math\]::Min\(\$Count, \$MaxHard\) \}')
@@ -620,8 +620,8 @@ $sBm = Get-Slot 4
 $sBm.burned = @()
 $nowBm = Get-Date
 Add-Burned $sBm '2a09:bac5:f41:297d::422:a1' 'quota'
-Add-Burned $sBm '2a09:bac5:f41:297d::422:a2' 'dead'
-Add-Burned $sBm '2a09:bac5:f41:297d::422:a3' 'used'
+Add-Burned $sBm '2a09:bac5:f41:297e::422:a2' 'dead'
+Add-Burned $sBm '2a09:bac5:f41:297f::422:a3' 'used'
 $rq = [string]$sBm.burned[0].reason
 $rd = [string]$sBm.burned[1].reason
 $hq = ([DateTime]::Parse([string]$sBm.burned[0].until) - $nowBm).TotalHours
@@ -635,14 +635,58 @@ Check 'slot.json preserva o motivo' ((([string]$sBm2.burned[0].reason) -eq 'quot
 $sGi = Get-Slot 4
 $sGi.burned = @(
   [ordered]@{ ip = '2a09:bac5:f41:297d::422:b1'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(-1).ToString('o'); reason = 'quota' },
-  [ordered]@{ ip = '2a09:bac5:f41:297d::422:b2'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o'); reason = 'dead' },
-  [ordered]@{ ip = '2a09:bac5:f41:297d::422:b3'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o') }
+  [ordered]@{ ip = '2a09:bac5:f41:297e::422:b2'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o'); reason = 'dead' },
+  [ordered]@{ ip = '2a09:bac5:f41:297f::422:b3'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o') }
 )
 $gi = @(Get-BurnedIps $sGi)
-Check 'Get-BurnedIps respeita o until: quota expirada some, dead fica' ((-not ($gi -contains '2a09:bac5:f41:297d::422:b1')) -and ($gi -contains '2a09:bac5:f41:297d::422:b2')) ($gi -join ',')
-Check 'entrada legada sem reason e tratada como dead' ($gi -contains '2a09:bac5:f41:297d::422:b3') ($gi -join ',')
-Add-Burned $sGi '2a09:bac5:f41:297d::422:b4' 'dead'
-Check 'Add-Burned aceita slot com entrada legada sem reason' (@($sGi.burned | Where-Object { $_.ip -eq '2a09:bac5:f41:297d::422:b3' }).Count -eq 1)
+Check 'Get-BurnedIps respeita o until: quota expirada some, dead fica' ((-not ($gi -contains '2a09:bac5:f41:297d::422:b1')) -and ($gi -contains '2a09:bac5:f41:297e::422:b2')) ($gi -join ',')
+Check 'entrada legada sem reason e tratada como dead' ($gi -contains '2a09:bac5:f41:297f::422:b3') ($gi -join ',')
+Add-Burned $sGi '2a09:bac5:f41:2981::422:b4' 'dead'
+Check 'Add-Burned aceita slot com entrada legada sem reason' (@($sGi.burned | Where-Object { $_.ip -eq '2a09:bac5:f41:297f::422:b3' }).Count -eq 1)
+# v1.16: burned por /64 (UniqKey): Add-Burned deduplica por chave e mantem o menor until;
+# Get-BurnedIps tambem deduplica e Test-IpBurnedInSlot olha o /64 inteiro.
+$sDp = Get-Slot 4
+$sDp.burned = @(
+  [ordered]@{ ip = '2a09:bac5:f41:2991::1'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(10).ToString('o'); reason = 'dead' },
+  [ordered]@{ ip = '2a09:bac5:f41:2991::2'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(4).ToString('o'); reason = 'quota' }
+)
+Add-Burned $sDp '2a09:bac5:f41:2991::3' 'dead'
+$dpUntilH = ([DateTime]::Parse([string]$sDp.burned[0].until) - (Get-Date)).TotalHours
+Check 'Add-Burned deduplica por /64 mantendo o menor until' (@($sDp.burned).Count -eq 1 -and [string]$sDp.burned[0].reason -eq 'quota' -and $dpUntilH -gt 3.8 -and $dpUntilH -lt 4.2) ('n=' + @($sDp.burned).Count + ' r=' + [string]$sDp.burned[0].reason + ' h=' + $dpUntilH)
+$sDpIps = [pscustomobject]@{ burned = @(
+  [ordered]@{ ip = '2a09:bac5:f41:2992::1'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(2).ToString('o'); reason = 'dead' },
+  [ordered]@{ ip = '2a09:bac5:f41:2992::2'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(2).ToString('o'); reason = 'dead' }
+) }
+Check 'Get-BurnedIps deduplica por /64' (@(Get-BurnedIps $sDpIps).Count -eq 1) ([string]@(Get-BurnedIps $sDpIps).Count)
+Check 'Test-IpBurnedInSlot queima qualquer IP da /64 e nao outra' ((Test-IpBurnedInSlot $sDpIps '2a09:bac5:f41:2992::9') -and (-not (Test-IpBurnedInSlot $sDpIps '2a09:bac5:f41:2993::9')))
+# v1.16: Import-FamilyHistory aceita linha legada (sem reason) e reason vazio como quota/watcher;
+# motivo diferente (exit) nao ensina a memoria de familias.
+$famFileT = Join-Path $poolDir 'families-v2.json'
+$famHistT = Join-Path $poolDir 'rotation-history.jsonl'
+$famBakF = $null; if (Test-Path -LiteralPath $famFileT) { $famBakF = [IO.File]::ReadAllText($famFileT) }
+$famBakH = $null; if (Test-Path -LiteralPath $famHistT) { $famBakH = [IO.File]::ReadAllText($famHistT) }
+Remove-Item -LiteralPath $famFileT -Force -ErrorAction SilentlyContinue
+$ipLegA = '2a09:4111:1:2::3:4'
+$ipLegB = '2a09:4222:1:2::3:4'
+$ipLegC = '2a09:4333:1:2::3:4'
+$atLeg = (Get-Date).ToString('o')
+$legLines = @(
+  (ConvertTo-Json -Compress -InputObject ([ordered]@{ at = $atLeg; before = $ipLegA; livedSec = 30 })),
+  (ConvertTo-Json -Compress -InputObject ([ordered]@{ at = $atLeg; before = $ipLegB; livedSec = 30; reason = '' })),
+  (ConvertTo-Json -Compress -InputObject ([ordered]@{ at = $atLeg; before = $ipLegC; livedSec = 30; reason = 'exit' }))
+)
+[IO.File]::WriteAllLines($famHistT, [string[]]$legLines, (New-Object Text.UTF8Encoding($false)))
+$script:famSeeded = $false
+$famsLeg = Read-Families
+$famLegA = Get-Family $ipLegA
+$famLegB = Get-Family $ipLegB
+$famLegC = Get-Family $ipLegC
+Check 'Import-FamilyHistory aceita linha sem reason e reason vazio; exit fica fora' ($famsLeg.ContainsKey($famLegA) -and $famsLeg.ContainsKey($famLegB) -and (-not $famsLeg.ContainsKey($famLegC))) ([string]$famsLeg.ContainsKey($famLegA) + '/' + [string]$famsLeg.ContainsKey($famLegB) + '/' + [string]$famsLeg.ContainsKey($famLegC))
+$script:famSeeded = $false
+if ($null -ne $famBakF) { [IO.File]::WriteAllText($famFileT, $famBakF, (New-Object Text.UTF8Encoding($false))) }
+else { Remove-Item -LiteralPath $famFileT -Force -ErrorAction SilentlyContinue }
+if ($null -ne $famBakH) { [IO.File]::WriteAllText($famHistT, $famBakH, (New-Object Text.UTF8Encoding($false))) }
+else { Remove-Item -LiteralPath $famHistT -Force -ErrorAction SilentlyContinue }
 $cfgTest = Join-Path $st 'config.json'
 $encBm = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($cfgTest, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":999}}', $encBm)
@@ -855,31 +899,36 @@ Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 180))
 $ex1 = Test-PoolExhausted
 $ex1NextOk = $false
 try { $ex1NextOk = ([DateTime]::Parse([string]$ex1.nextFreeAt)).ToUniversalTime() -gt (Get-Date).ToUniversalTime().AddMinutes(45) } catch { }
-Check 'exaustao: tudo queimado e proxima quota longe -> next-too-far' ([bool]$ex1.exhausted -eq $true -and [string]$ex1.why -eq 'next-too-far' -and [int]$ex1.available -eq 0 -and [string]$ex1.nextFreeAt -ne '' -and $ex1NextOk) ($ex1 | ConvertTo-Json -Compress)
+Check 'exaustao: diagnostico nao conclui exaustao por historico (exhausted=false)' ([bool]$ex1.exhausted -eq $false -and [string]$ex1.why -eq '' -and [int]$ex1.available64 -eq 0 -and [string]$ex1.nextFreeAt -ne '' -and $ex1NextOk) ($ex1 | ConvertTo-Json -Compress)
 
 Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'dead' 600), (ExBurn $exIpA 'quota' -5))
 Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'dead' 600))
 $ex2 = Test-PoolExhausted
-Check 'exaustao: sem quota viva e sem /64 livre -> all-burned' ([bool]$ex2.exhausted -eq $true -and [string]$ex2.why -eq 'all-burned' -and [int]$ex2.available -eq 0 -and [string]$ex2.nextFreeAt -eq '') ($ex2 | ConvertTo-Json -Compress)
+Check 'exaustao: sem quota viva nextFreeAt vazio e nada disponivel' ([bool]$ex2.exhausted -eq $false -and [int]$ex2.available64 -eq 0 -and [string]$ex2.nextFreeAt -eq '' -and [string]$ex2.why -eq '') ($ex2 | ConvertTo-Json -Compress)
 
 Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 180))
 Set-ExSlot 2 $exIpB @()
 $ex3 = Test-PoolExhausted
-Check 'exaustao: um /64 livre -> nao exausto' ([bool]$ex3.exhausted -eq $false -and [int]$ex3.available -eq 1 -and [string]$ex3.why -eq '') ($ex3 | ConvertTo-Json -Compress)
+Check 'exaustao: um /64 livre disponivel (available64=1)' ([bool]$ex3.exhausted -eq $false -and [int]$ex3.available64 -eq 1 -and [string]$ex3.why -eq '') ($ex3 | ConvertTo-Json -Compress)
 
 Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 10))
 Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 20))
 $ex4 = Test-PoolExhausted
 $ex4NextOk = $false
-try { $ex4NextOk = ([DateTime]::Parse([string]$ex4.nextFreeAt)).ToUniversalTime() -le (Get-Date).ToUniversalTime().AddMinutes(45) } catch { }
-Check 'exaustao: proxima quota dentro do horizonte -> nao exausto' ([bool]$ex4.exhausted -eq $false -and [int]$ex4.available -eq 0 -and [string]$ex4.why -eq '' -and [string]$ex4.nextFreeAt -ne '' -and $ex4NextOk) ($ex4 | ConvertTo-Json -Compress)
+try { $ex4NextOk = ([DateTime]::Parse([string]$ex4.nextFreeAt)).ToUniversalTime() -le (Get-Date).ToUniversalTime().AddMinutes(15) -and ([DateTime]::Parse([string]$ex4.nextFreeAt)).ToUniversalTime() -gt (Get-Date).ToUniversalTime().AddMinutes(8) } catch { }
+Check 'exaustao: nextFreeAt e a menor quota viva' ([bool]$ex4.exhausted -eq $false -and [int]$ex4.available64 -eq 0 -and [string]$ex4.why -eq '' -and $ex4NextOk) ($ex4 | ConvertTo-Json -Compress)
+
+Set-ExSlot 1 $exIpA @((ExBurn '2a09:f002:2:2::9' 'dead' 60))
+Set-ExSlot 2 $exIpB @((ExBurn '2a09:f001:1:1::9' 'dead' 60))
+$ex5 = Test-PoolExhausted
+Check 'exaustao: /64 queimado em outro slot nao fica disponivel' ([int]$ex5.available64 -eq 0 -and [string]$ex5.nextFreeAt -eq '' -and [bool]$ex5.exhausted -eq $false) ($ex5 | ConvertTo-Json -Compress)
 
 Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 120))
 Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 180))
 Write-PoolStatus @(Get-AllSlots)
 $pstEx = Read-Json (Join-Path $poolDir 'pool-status.json')
 $pstExOk = ($null -ne $pstEx -and $null -ne $pstEx.PSObject.Properties['exhausted'] -and $null -ne $pstEx.PSObject.Properties['nextFreeAt'] -and $null -ne $pstEx.PSObject.Properties['available64'])
-Check 'pool-status publica exhausted, nextFreeAt e available64' ($pstExOk -and [bool]$pstEx.exhausted -eq $true -and [int]$pstEx.available64 -eq 0 -and [string]$pstEx.nextFreeAt -ne '') ([string]$pstEx.exhausted + '/' + [string]$pstEx.nextFreeAt + '/' + [string]$pstEx.available64)
+Check 'pool-status publica exhausted=false, nextFreeAt e available64' ($pstExOk -and [bool]$pstEx.exhausted -eq $false -and [int]$pstEx.available64 -eq 0 -and [string]$pstEx.nextFreeAt -ne '') ([string]$pstEx.exhausted + '/' + [string]$pstEx.nextFreeAt + '/' + [string]$pstEx.available64)
 
 $cfgEx = Join-Path $st 'config.json'
 $encEx = New-Object Text.UTF8Encoding($false)
@@ -950,6 +999,77 @@ Write-DryHistT @((DryJsonT 1 $false 'boot'), (DryJsonT 2 $false 'boot'), (DryJso
 $dryR5 = Test-RotateDry
 Check 'rotate-dry: motivo boot nao entra no gate' ([bool]$dryR5.dry -eq $false -and [int]$dryR5.tries -eq 0) ('dry=' + $dryR5.dry + ' tries=' + $dryR5.tries + ' fresh=' + $dryR5.fresh)
 
+# v1.16: Test-RotateDry valida o historico inteiro na janela: legadas (sem reason) e reason vazio
+# contam; malformadas, IPv6 invalido, prefixo declarado divergente, mesma /64, familia queimada,
+# slot queimado (swap tem prioridade sobre slot) e motivo nao-quota nao contam como saida nova.
+$leg1 = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o'); ok = $false; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9' })
+$leg2 = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-2).ToString('o'); ok = $false; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9'; reason = '' })
+Write-DryHistT @($leg1, $leg2, $leg1, $leg2)
+$dryR6 = Test-RotateDry
+Check 'rotate-dry: legadas sem reason e reason vazio contam como quota/watcher' ([bool]$dryR6.dry -eq $true -and [int]$dryR6.tries -eq 4 -and [int]$dryR6.fresh -eq 0) ('dry=' + $dryR6.dry + ' tries=' + $dryR6.tries + ' fresh=' + $dryR6.fresh)
+
+$dryMal = @('{nao json', '{}', '[]', (ConvertTo-Json -Compress -InputObject ([ordered]@{ at = 'data-invalida'; ok = $true; reason = 'quota'; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9' })))
+Write-DryHistT @($dryMal[0], (DryJsonT 4 $false), $dryMal[1], (DryJsonT 3 $false), $dryMal[2], (DryJsonT 2 $false), $dryMal[3], (DryJsonT 1 $false), (DryJsonT 5 $false 'exit'))
+$dryR7 = Test-RotateDry
+Check 'rotate-dry: linhas malformadas e data invalida sao ignoradas' ([bool]$dryR7.dry -eq $true -and [int]$dryR7.tries -eq 4) ('dry=' + $dryR7.dry + ' tries=' + $dryR7.tries)
+
+Write-DryHistT @((DryJsonT 1 $true 'quota' 'fd00:1:2:3::1' 'nao-e-ip'), (DryJsonT 2 $true 'quota' 'fd00:1:2:3::1' 'fd00:1:2:3::2'), (DryJsonT 3 $true 'quota' 'fd00:1:2:3::1' 'fd00:9:9:9::9'))
+$dryR8 = Test-RotateDry
+Check 'rotate-dry: IPv6 invalido e mesma /64 nao sao saida nova' ([bool]$dryR8.dry -eq $false -and [int]$dryR8.tries -eq 3 -and [int]$dryR8.fresh -eq 1) ('dry=' + $dryR8.dry + ' tries=' + $dryR8.tries + ' fresh=' + $dryR8.fresh)
+Write-DryHistT @((DryJsonT 1 $true 'quota' 'fd00:1:2:3::1' 'nao-e-ip'), (DryJsonT 2 $true 'quota' 'fd00:1:2:3::1' 'fd00:1:2:3::2'), (DryJsonT 3 $true 'quota' 'fd00:1:2:3::1' 'fd00:1:2:3::3'), (DryJsonT 4 $false 'quota'))
+$dryR9 = Test-RotateDry
+Check 'rotate-dry: quatro tentativas sem /64 novo = dry' ([bool]$dryR9.dry -eq $true -and [int]$dryR9.tries -eq 4 -and [int]$dryR9.fresh -eq 0) ('dry=' + $dryR9.dry + ' tries=' + $dryR9.tries + ' fresh=' + $dryR9.fresh)
+
+$bpGood = Get-Prefix64 'fd00:1:2:3::1'
+$apGood = Get-Prefix64 'fd00:9:9:9::9'
+$pMismatch = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o'); reason = 'quota'; ok = $true; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9'; beforePrefix = 'fd00:9:9:9' })
+$pMatch = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-2).ToString('o'); reason = 'quota'; ok = $true; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9'; beforePrefix = $bpGood; afterPrefix = $apGood })
+Write-DryHistT @($pMismatch)
+$dryR10 = Test-RotateDry
+Check 'rotate-dry: prefixo declarado divergente nao e saida nova' ([int]$dryR10.fresh -eq 0) ('fresh=' + $dryR10.fresh)
+Write-DryHistT @($pMatch)
+$dryR11 = Test-RotateDry
+Check 'rotate-dry: prefixos declarados corretos aceitam a saida nova' ([int]$dryR11.fresh -eq 1) ('fresh=' + $dryR11.fresh)
+
+# familia queimada: after fd00:9:9:9::9 na familia fd00:9:*:9::9
+$famAfterDry = Get-Family 'fd00:9:9:9::9'
+Set-Outcomes $famAfterDry @('q', 'q')
+Write-DryHistT @((DryJsonT 1 $true 'quota' 'fd00:1:2:3::1' 'fd00:9:9:9::9'))
+$dryR12 = Test-RotateDry
+Check 'rotate-dry: saida em familia queimada nao e fresca' ([int]$dryR12.fresh -eq 0) ('fresh=' + $dryR12.fresh)
+$allFamDry = Read-Families
+if ($allFamDry.ContainsKey($famAfterDry)) { $allFamDry.Remove($famAfterDry); Write-Json $familiesFile $allFamDry }
+Write-DryHistT @((DryJsonT 1 $true 'quota' 'fd00:1:2:3::1' 'fd00:9:9:9::9'))
+$dryR13 = Test-RotateDry
+Check 'rotate-dry: familia limpa volta a aceitar a saida' ([int]$dryR13.fresh -eq 1) ('fresh=' + $dryR13.fresh)
+
+# slot queimado: slot 3 tem fd00:9:9:9::1 queimado (mesma /64 do after); swap tem prioridade sobre slot
+$sD3 = Get-Slot 3
+$sD3.burned = @([ordered]@{ ip = 'fd00:9:9:9::1'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(2).ToString('o'); reason = 'dead' })
+Save-Slot $sD3
+$sD4 = Get-Slot 4
+$sD4.burned = @()
+Save-Slot $sD4
+$slotLine = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o'); reason = 'quota'; ok = $true; slot = 3; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9' })
+$swapLine = ConvertTo-Json -Compress -InputObject ([ordered]@{ at = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o'); reason = 'quota'; ok = $true; slot = 3; swap = 4; before = 'fd00:1:2:3::1'; after = 'fd00:9:9:9::9' })
+Write-DryHistT @($slotLine)
+$dryR14 = Test-RotateDry
+Check 'rotate-dry: saida queimada no slot alvo nao e fresca' ([int]$dryR14.fresh -eq 0) ('fresh=' + $dryR14.fresh)
+Write-DryHistT @($swapLine)
+$dryR15 = Test-RotateDry
+Check 'rotate-dry: swap usa o slot de destino e nao o slot de origem' ([int]$dryR15.fresh -eq 1) ('fresh=' + $dryR15.fresh)
+$sD4 = Get-Slot 4
+$sD4.burned = @([ordered]@{ ip = 'fd00:9:9:9::2'; at = (Get-Date).ToString('o'); until = (Get-Date).AddHours(2).ToString('o'); reason = 'dead' })
+Save-Slot $sD4
+Write-DryHistT @($swapLine)
+$dryR16 = Test-RotateDry
+Check 'rotate-dry: swap com saida queimada no slot de destino e rejeitado' ([int]$dryR16.fresh -eq 0) ('fresh=' + $dryR16.fresh)
+
+Write-DryHistT @((DryJsonT 1 $false), (DryJsonT 2 $false), (DryJsonT 3 $false))
+$dryR17 = Test-RotateDry -MinTries 3
+$dryR18 = Test-RotateDry -MinTries 4
+Check 'rotate-dry: MinTries decide o empate com poucas tentativas' ([bool]$dryR17.dry -eq $true -and [int]$dryR17.tries -eq 3 -and [bool]$dryR18.dry -eq $false) ('m3=' + $dryR17.dry + ' m4=' + $dryR18.dry)
+
 if ($null -ne $dryHistBakT) { [IO.File]::WriteAllText($dryHistT, $dryHistBakT, (New-Object Text.UTF8Encoding($false))) }
 else { Remove-Item -LiteralPath $dryHistT -Force -ErrorAction SilentlyContinue }
 
@@ -968,6 +1088,57 @@ $nFilePool = ([regex]::Matches($batEx, '-File "%OC_POOL_STATE%\\warp-pool\.ps1" 
 Check 'launcher usa -File -Action em todas as chamadas do pool' ($nFilePool -ge 10) ([string]$nFilePool)
 Check 'OC_WPSWAP usa aspas duplas' ((-not ($batEx -match "OC_WPSWAP= -Swap -Instance '")) -and ($batEx -match 'OC_WPSWAP= -Swap -Instance "%OC_SID%"'))
 Check 'quota_blocked segue para o RESLIMIT' ($batEx -match '(?m)^if defined RESLIMIT goto :quota_blocked\r?$')
+
+# ---- 19c. Rotate-Slot transacional (v1.16) -----------------------------------------------------
+Write-Host 'rotacao transacional'
+$origStartSlotRot = ${function:Start-Slot}
+$script:rotCalls = @()
+$rotOldIp = '2a09:7000:1:1::1'
+$rotIpSince0 = (Get-Date).AddMinutes(-10).ToString('o')
+$sR = Get-Slot 4
+$sR.ip = $rotOldIp; $sR.health = 'up'; $sR.pid = 4242; $sR.pidStart = [long]0; $sR.owner = $null; $sR.burned = @(); $sR.rotations = 0
+$sR | Add-Member -NotePropertyName ipSince -NotePropertyValue $rotIpSince0 -Force
+Save-Slot $sR
+$Reason = ''
+$rotHistT = Join-Path $poolDir 'rotation-history.jsonl'
+function Start-Slot {
+  param([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @())
+  $script:rotCalls += ('fail:' + [string]$NewIdentity)
+  return @{ ok = $false; reason = 'no trace'; slot = $n; ip = '' }
+}
+$rFail = Rotate-Slot 4
+$sRF = Get-Slot 4
+$lkFree = Lock-Slot 4 100
+$lockFreeOk = ($null -ne $lkFree); if ($lkFree) { $lkFree.Dispose() }
+$lastRotLine = ([IO.File]::ReadAllLines($rotHistT) | Where-Object { $_.Trim() } | Select-Object -Last 1 | ConvertFrom-Json)
+Check 'rotacao falha mantem IP, ipSince e nao queima o antigo' ((-not [bool]$rFail.ok) -and [string]$sRF.ip -eq $rotOldIp -and [string]$sRF.ipSince -eq $rotIpSince0 -and @($sRF.burned).Count -eq 0 -and [int]$sRF.rotations -eq 1 -and [string]$sRF.health -eq 'degraded' -and $lockFreeOk) ('ok=' + $rFail.ok + ' ip=' + $sRF.ip + ' since=' + $sRF.ipSince + ' burned=' + @($sRF.burned).Count + ' rot=' + $sRF.rotations + ' health=' + $sRF.health + ' lock=' + $lockFreeOk)
+Check 'rotacao falha registra linha ok=false com before/after antigos' ([bool]$lastRotLine.ok -eq $false -and [string]$lastRotLine.before -eq $rotOldIp -and [string]$lastRotLine.after -eq $rotOldIp -and [int]$lastRotLine.same64 -eq 0) ([string]$lastRotLine.before + '->' + [string]$lastRotLine.after + ' ok=' + [string]$lastRotLine.ok)
+
+$script:rotCalls = @()
+function Start-Slot {
+  param([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @())
+  $script:rotCalls += ('same:' + [string]$n + ':' + [string]$NewIdentity)
+  return @{ ok = $true; reason = ''; slot = $n; ip = '2a09:7000:1:1::2'; port = 42004; trace = [pscustomobject]@{ ip = '2a09:7000:1:1::2'; colo = 'GRU'; warp = 'on' } }
+}
+$rSame = Rotate-Slot 4
+$sRS = Get-Slot 4
+$lastSameLine = ([IO.File]::ReadAllLines($rotHistT) | Where-Object { $_.Trim() } | Select-Object -Last 1 | ConvertFrom-Json)
+Check 'rotacao same64 conta por tentativa e nao aceita como nova' ((-not [bool]$rSame.ok) -and [int]$rSame.same64 -eq 6 -and @($script:rotCalls).Count -eq 7 -and [string]$sRS.ip -eq $rotOldIp -and @($sRS.burned).Count -eq 0 -and [string]$sRS.ipSince -eq $rotIpSince0 -and [int]$sRS.rotations -eq 2 -and [int]$lastSameLine.same64 -eq 6 -and $lastSameLine.beforePrefix -eq $lastSameLine.afterPrefix) ('ok=' + $rSame.ok + ' same64=' + $rSame.same64 + ' calls=' + @($script:rotCalls).Count + ' ip=' + $sRS.ip + ' burn=' + @($sRS.burned).Count + ' hist=' + $lastSameLine.same64)
+
+$script:rotCalls = @()
+function Start-Slot {
+  param([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @())
+  $script:rotCalls += ('ok:' + [string]$n)
+  return @{ ok = $true; reason = ''; slot = $n; ip = '2a09:7001:2:2::9'; port = 42004; trace = [pscustomobject]@{ ip = '2a09:7001:2:2::9'; colo = 'GRU'; warp = 'on' } }
+}
+$rOk = Rotate-Slot 4 -BurnReason quota
+$sRO = Get-Slot 4
+$lastOkLine = ([IO.File]::ReadAllLines($rotHistT) | Where-Object { $_.Trim() } | Select-Object -Last 1 | ConvertFrom-Json)
+$sinceAge = 9999.0
+try { $sinceAge = ((Get-Date) - [DateTime]::Parse([string]$sRO.ipSince)).TotalSeconds } catch { }
+$burnOld = @($sRO.burned | Where-Object { [string]$_.ip -eq $rotOldIp -and [string]$_.reason -eq 'quota' }).Count
+Check 'rotacao com saida nova queima o antigo, zera ipSince e grava historico' ([bool]$rOk.ok -and [string]$sRO.ip -eq '2a09:7001:2:2::9' -and $sinceAge -ge 0 -and $sinceAge -lt 10 -and $burnOld -eq 1 -and (Test-IpBurnedInSlot $sRO $rotOldIp) -and [int]$sRO.rotations -eq 3 -and [bool]$lastOkLine.ok -and [string]$lastOkLine.before -eq $rotOldIp -and [string]$lastOkLine.after -eq '2a09:7001:2:2::9' -and $lastOkLine.afterPrefix -ne $lastOkLine.beforePrefix) ('ok=' + $rOk.ok + ' ip=' + $sRO.ip + ' age=' + $sinceAge + ' burn=' + $burnOld + ' rot=' + $sRO.rotations)
+Set-Item -Path Function:\Start-Slot -Value $origStartSlotRot
 
 # ---- 20. hibrido WARP/WireGuard por slot (v1.15) -------------------------------------------------
 Write-Host 'hibrido manual'
@@ -1049,6 +1220,349 @@ $pstWg = Read-Json (Join-Path $poolDir 'pool-status.json')
 $manualNow = @(Get-AllSlots | Where-Object { [string]$_.identity -eq 'manual' }).Count
 Check 'pool-status publica manualSlots' ($null -ne $pstWg -and $null -ne $pstWg.PSObject.Properties['manualSlots'] -and [int]$pstWg.manualSlots -eq $manualNow -and $manualNow -ge 2) ([string]$pstWg.manualSlots + '/' + $manualNow)
 
+# ---- 21. locks, escrita atomica e transacoes (v1.16) ------------------------------------------
+Write-Host 'locks e escrita atomica'
+$childDir = Join-Path ([IO.Path]::GetTempPath()) ('wpool-child-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $childDir | Out-Null
+$encChild = New-Object Text.UTF8Encoding($false)
+function Quote-PsLit([string]$s) { return ("'" + ($s -replace "'", "''") + "'") }
+function New-WpoolChild([string]$name, [string]$body) {
+  $p = Join-Path $childDir $name
+  $head = "`$ErrorActionPreference = 'Stop'`r`n`$env:WPOOL_LIB_ONLY = '1'`r`n"
+  $head += ('. ' + (Quote-PsLit $poolScript) + ' -State ' + (Quote-PsLit $st) + ' -Action status' + "`r`n")
+  $catch = '} catch { [IO.File]::WriteAllText(' + (Quote-PsLit ($p + '.err')) + ', [string]$_.Exception.ToString()); exit 99 }'
+  [IO.File]::WriteAllText($p, ($head + "try {`r`n" + $body + "`r`n" + $catch + "`r`n"), $encChild)
+  return $p
+}
+function Start-WpoolChild([string]$path) {
+  $psx = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  return Start-Process -FilePath $psx -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $path + '"')) -WindowStyle Hidden -PassThru
+}
+function Get-WpoolChildErr([string]$path) {
+  $ep = $path + '.err'
+  if (Test-Path -LiteralPath $ep) { try { return [IO.File]::ReadAllText($ep) } catch { } }
+  return ''
+}
+function Wait-WpoolChild($p, [int]$ms = 30000) {
+  $done = $false
+  try { $done = $p.WaitForExit($ms) } catch { $done = $false }
+  if (-not $done) { try { $p.Kill() } catch { }; return -1 }
+  try { $p.Refresh() } catch { }
+  return [int]$p.ExitCode
+}
+
+$cjTarget = Join-Path $childDir 'shared.json'
+Write-Json $cjTarget ([ordered]@{ writer = 0; i = 0; pad = ('x' * 3000) })
+$writerBodyT = @'
+$pad = ('x' * 3000)
+for ($i = 0; $i -lt 30; $i++) {
+  Write-Json __TARGET__ ([ordered]@{ writer = __W__; i = $i; pad = $pad })
+  Start-Sleep -Milliseconds 5
+}
+exit 0
+'@
+$readerBodyT = @'
+$bad = 0; $nulls = 0
+for ($i = 0; $i -lt 150; $i++) {
+  $o = Read-Json __TARGET__
+  if (-not $o) { $nulls++ }
+  elseif (-not $o.PSObject.Properties['pad'] -or ([string]$o.pad).Length -ne 3000 -or -not $o.PSObject.Properties['writer']) { $bad++ }
+  Start-Sleep -Milliseconds 8
+}
+[IO.File]::WriteAllText(__OUT__, ('nulls=' + $nulls + ' bad=' + $bad))
+if ($nulls -gt 0 -or $bad -gt 0) { exit 2 }
+exit 0
+'@
+$wProcs = @(); $wPaths = @()
+for ($w = 1; $w -le 3; $w++) {
+  $wb = $writerBodyT.Replace('__TARGET__', (Quote-PsLit $cjTarget)).Replace('__W__', [string]$w)
+  $wp = New-WpoolChild ('writer' + $w + '.ps1') $wb
+  $wPaths += $wp
+  $wProcs += (Start-WpoolChild $wp)
+}
+$rPath = New-WpoolChild 'reader.ps1' ($readerBodyT.Replace('__TARGET__', (Quote-PsLit $cjTarget)).Replace('__OUT__', (Quote-PsLit (Join-Path $childDir 'reader.out'))))
+$rProc = Start-WpoolChild $rPath
+$wCodes = @()
+foreach ($p in $wProcs) { $wCodes += (Wait-WpoolChild $p 30000) }
+$rCode = Wait-WpoolChild $rProc 30000
+$readerOut = ''; try { $readerOut = [IO.File]::ReadAllText((Join-Path $childDir 'reader.out')) } catch { }
+$wErrs = @($wPaths | ForEach-Object { Get-WpoolChildErr $_ }) -join ''
+Check 'Write-Json concorrente: escritores e leitor sem erro' (@($wCodes | Where-Object { $_ -ne 0 }).Count -eq 0 -and $rCode -eq 0) ('w=' + ($wCodes -join ',') + ' r=' + $rCode + ' out=' + $readerOut + ' err=' + $wErrs + (Get-WpoolChildErr $rPath))
+
+$cjFinal = Read-Json $cjTarget
+$cjBytes = [IO.File]::ReadAllBytes($cjTarget)
+$cjBom = ($cjBytes.Length -ge 3 -and $cjBytes[0] -eq 0xEF -and $cjBytes[1] -eq 0xBB -and $cjBytes[2] -eq 0xBF)
+$cjTmp = @(Get-ChildItem -LiteralPath $childDir -Filter 'shared.json.*.tmp' -File -ErrorAction SilentlyContinue).Count
+Check 'Write-Json atomico deixa JSON valido, sem BOM e sem .tmp' ($null -ne $cjFinal -and ([string]$cjFinal.pad).Length -eq 3000 -and -not $cjBom -and $cjTmp -eq 0) ('bom=' + $cjBom + ' tmp=' + $cjTmp)
+
+$rlk = Join-Path $childDir 'reentrant.lock'
+$t1 = Lock-File $rlk 500
+$t2 = Lock-File $rlk 500
+if ($t2) { $t2.Dispose() }
+$blocked = $false
+try { $fsB = [IO.File]::Open($rlk, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $fsB.Dispose() } catch [IO.IOException] { $blocked = $true }
+if ($t1) { $t1.Dispose() }
+$openedAfter = $false
+try { $fsA = [IO.File]::Open($rlk, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $fsA.Dispose(); $openedAfter = $true } catch [IO.IOException] { }
+Check 'Lock-File reentrante: token interno nao solta o lock externo' ($null -ne $t1 -and $null -ne $t2 -and $blocked -and $openedAfter) ('blocked=' + $blocked + ' after=' + $openedAfter)
+
+$readyFile = Join-Path $childDir 'lock-ready.txt'
+$holderBody = @'
+$lk = Lock-Slot 2 4000
+if (-not $lk) { exit 5 }
+[IO.File]::WriteAllText(__READY__, 'held')
+Start-Sleep -Milliseconds 1400
+$lk.Dispose()
+exit 0
+'@
+$holderPath = New-WpoolChild 'slotholder.ps1' ($holderBody.Replace('__READY__', (Quote-PsLit $readyFile)))
+$holderProc = Start-WpoolChild $holderPath
+$waited = 0
+while (-not (Test-Path -LiteralPath $readyFile) -and $waited -lt 6000) { Start-Sleep -Milliseconds 25; $waited += 25 }
+$slot2Locked = $false
+if ((Test-Path -LiteralPath $readyFile)) {
+  $probe2 = Lock-Slot 2 120
+  if ($probe2) { $probe2.Dispose() } else { $slot2Locked = $true }
+}
+$partial = Lock-Slots @(1, 2) 150
+$rollbackOk = $false
+if ($null -eq $partial) {
+  $rb = Lock-Slot 1 200
+  if ($rb) { $rb.Dispose(); $rollbackOk = $true }
+}
+$holderCode = Wait-WpoolChild $holderProc 10000
+$afterRel = Lock-Slot 2 500
+$afterOk = ($null -ne $afterRel)
+if ($afterRel) { $afterRel.Dispose() }
+Check 'Lock-Slot entre processos: espera o dono e Lock-Slots desfaz parcial' ($slot2Locked -and $rollbackOk -and $holderCode -eq 0 -and $afterOk) ('locked=' + $slot2Locked + ' partialNull=' + ($null -eq $partial) + ' rollback=' + $rollbackOk + ' holder=' + $holderCode + ' after=' + $afterOk + ' err=' + (Get-WpoolChildErr $holderPath))
+
+$orderBodyT = @'
+$bad = 0
+for ($i = 0; $i -lt 40; $i++) {
+  $l = Lock-Slots __SLOTS__ 4000
+  if (-not $l) { $bad++; break }
+  Start-Sleep -Milliseconds 4
+  Dispose-Locks $l
+}
+if ($bad -gt 0) { exit 6 }
+exit 0
+'@
+$oAPath = New-WpoolChild 'orderA.ps1' ($orderBodyT.Replace('__SLOTS__', '@(4, 3)'))
+$oBPath = New-WpoolChild 'orderB.ps1' ($orderBodyT.Replace('__SLOTS__', '@(3, 4)'))
+$oA = Start-WpoolChild $oAPath
+$oB = Start-WpoolChild $oBPath
+$oACode = Wait-WpoolChild $oA 30000
+$oBCode = Wait-WpoolChild $oB 30000
+Check 'Lock-Slots em ordem canonica nao trava entre dois processos' ($oACode -eq 0 -and $oBCode -eq 0) ('a=' + $oACode + ' b=' + $oBCode + ' err=' + (Get-WpoolChildErr $oAPath) + (Get-WpoolChildErr $oBPath))
+
+Write-Host 'swap atomico e reap'
+# Reloads earlier in the suite redefined the real functions; restore the no-process/no-network stubs.
+function Test-SlotProcess($s) { return $true }
+function Test-Port([int]$port) { return $true }
+function Start-SlotProcess([int]$n) { throw 'Start-SlotProcess must not run in tests' }
+function Stop-SlotProcess([int]$n) { return $true }
+function Measure-Slot($s, [int]$timeoutSec = 8) {
+  return @{ ok = $true; reason = ''; trace = [pscustomobject]@{ ip = [string]$s.ip; colo = 'GRU'; warp = 'on' } }
+}
+$origStartSlot21 = ${function:Start-Slot}
+Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+function Reset-SwapSlot([int]$n, [string]$ip, [string]$health = 'up', $owner = $null) {
+  $s = Get-Slot $n
+  $s.ip = $ip; $s.health = $health; $s.colo = 'GRU'; $s.warp = 'on'; $s.pid = 4242; $s.pidStart = [long]0
+  $s.owner = $owner; $s.burned = @(); $s.rotations = 0
+  Save-Slot $s
+}
+$swOld = '2a09:bac1:1140:36a8::39c:9'
+$swNew = '2a09:bac5:f41:297d::422:7'
+$swOwn = [ordered]@{ instance = 'swapx'; kind = 'lease'; at = (Get-Date).ToString('o'); renewedAt = (Get-Date).ToString('o') }
+Reset-SwapSlot 1 $swOld 'up' $swOwn
+$s2sw = Get-Slot 2; $s2sw.ip = $swNew; $s2sw.health = 'up'; $s2sw.pid = 4242; $s2sw.pidStart = [long]0; $s2sw.owner = $null; $s2sw.burned = @()
+$s2sw | Add-Member -NotePropertyName ipSince -NotePropertyValue ((Get-Date).AddHours(-2).ToString('o')) -Force
+Save-Slot $s2sw
+Reset-SwapSlot 3 '' 'down'
+Reset-SwapSlot 4 '' 'down'
+$nowSw = (Get-Date).ToString('o')
+Write-Json (Join-Path $claimsDir 'swapx.json') ([ordered]@{ instance = 'swapx'; slot = 1; port = (SlotPort 1); ip = $swOld; at = $nowSw; renewedAt = $nowSw; owner = $swOwn })
+$Count = 4; $Max = 8; $FastSwap = 1; $Swap = [switch]$true; $Reason = 'quota'; $Instance = 'swapx'
+$Cause = 'quota'; $Source = 'teste'; $Matched = 'quota'; $Streak = 1
+$toSw = Invoke-SwapToSpare 1
+$s1Sw = Get-Slot 1; $s2Sw = Get-Slot 2
+$cSw = Read-Json (Join-Path $claimsDir 'swapx.json')
+$egSw = Read-Json (Instance-EgressPath 'swapx')
+$lastSw = ([IO.File]::ReadAllLines((Join-Path $poolDir 'rotation-history.jsonl')) | Where-Object { $_.Trim() } | Select-Object -Last 1 | ConvertFrom-Json)
+$newSinceAge = 9999.0
+try { $newSinceAge = ((Get-Date) - [DateTime]::Parse([string]$s2Sw.ipSince)).TotalSeconds } catch { }
+$swLocks = Lock-Slots @(1, 2) 200
+$swLocksFree = ($null -ne $swLocks)
+if ($swLocks) { Dispose-Locks $swLocks }
+$srcBurnedQuota = @($s1Sw.burned | Where-Object { [string]$_.ip -eq $swOld -and [string]$_.reason -eq 'quota' }).Count
+Check 'swap atomico: claim, egress e slot novo mudam juntos e locks ficam livres' ($toSw -eq 2 -and $null -ne $cSw -and [int]$cSw.slot -eq 2 -and [int]$cSw.port -eq (SlotPort 2) -and [string]$cSw.ip -eq $swNew -and $null -ne $egSw -and [int]$egSw.slot -eq 2 -and [string]$egSw.ip -eq $swNew -and [string]$s2Sw.owner.instance -eq 'swapx' -and [string]$s2Sw.ip -eq $swNew -and $newSinceAge -ge 0 -and $newSinceAge -lt 15 -and $null -eq $s1Sw.owner -and $srcBurnedQuota -eq 1 -and (Test-IpBurnedInSlot $s1Sw $swOld) -and $swLocksFree) ('to=' + $toSw + ' claim=' + $(if ($cSw) { [string]$cSw.slot } else { '-' }) + ' eg=' + $(if ($egSw) { [string]$egSw.slot } else { '-' }) + ' age=' + $newSinceAge + ' burn=' + $srcBurnedQuota + ' locks=' + $swLocksFree + ' famBad=' + (Test-FamilyBad $swNew) + ' s2=' + [string]$s2Sw.health + '/' + [string]$s2Sw.ip + '/' + [string]$s2Sw.owner.instance + ' claimI=' + [string]$cSw.instance + ' sw=' + [string]$Swap + '/' + [string]$FastSwap + '/' + [string]$Reason + '/' + [string]$Instance + ' count=' + $Count)
+Check 'swap atomico registra historico com slot de origem e destino' ([bool]$lastSw.ok -and [int]$lastSw.slot -eq 1 -and [int]$lastSw.swap -eq 2 -and [string]$lastSw.before -eq $swOld -and [string]$lastSw.after -eq $swNew -and [string]$lastSw.reason -eq 'quota') ([string]$lastSw.slot + '->' + [string]$lastSw.swap + ' ' + [string]$lastSw.before + '->' + [string]$lastSw.after)
+
+# Reserva com dono vivo nao e usada e nada muda.
+$swOwn2 = [ordered]@{ instance = 'swapy'; kind = 'lease'; at = (Get-Date).ToString('o'); renewedAt = (Get-Date).ToString('o') }
+$otherOwn = [ordered]@{ instance = 'outro'; kind = 'lease'; at = (Get-Date).ToString('o'); renewedAt = (Get-Date).ToString('o') }
+Reset-SwapSlot 1 $swOld 'up' $swOwn2
+Reset-SwapSlot 2 $swNew 'up' $otherOwn
+$Instance = 'swapy'
+$nowSw2 = (Get-Date).ToString('o')
+Write-Json (Join-Path $claimsDir 'swapy.json') ([ordered]@{ instance = 'swapy'; slot = 1; port = (SlotPort 1); ip = $swOld; at = $nowSw2; renewedAt = $nowSw2; owner = $swOwn2 })
+$toSw2 = Invoke-SwapToSpare 1
+$cSw2 = Read-Json (Join-Path $claimsDir 'swapy.json')
+$s2Sw2 = Get-Slot 2
+Check 'swap nao move claim para reserva ocupada' ($toSw2 -eq 0 -and [int]$cSw2.slot -eq 1 -and [string]$s2Sw2.owner.instance -eq 'outro' -and [string](Get-Slot 1).owner.instance -eq 'swapy') ('to=' + $toSw2 + ' claim=' + [string]$cSw2.slot)
+$Swap = [switch]$false
+
+Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+$deadOwner = [ordered]@{ instance = 'deadinst'; kind = 'process'; pid = 999999; ticks = [long]1; name = 'none' }
+$reapIp = '2a09:5200:1:2::1'
+$sRp = Get-Slot 2
+$sRp.ip = $reapIp; $sRp.health = 'up'; $sRp.owner = $deadOwner; $sRp.burned = @(); Save-Slot $sRp
+Write-Json (Join-Path $claimsDir 'deadinst.json') ([ordered]@{ instance = 'deadinst'; slot = 2; port = (SlotPort 2); ip = $reapIp; at = (Get-Date).ToString('o'); renewedAt = (Get-Date).ToString('o'); owner = $deadOwner })
+$egDeadDir = Join-Path $st 'instances\deadinst'
+New-Item -ItemType Directory -Force -Path $egDeadDir | Out-Null
+$egDeadFile = Join-Path $egDeadDir 'egress.json'
+Write-Json $egDeadFile ([ordered]@{ slot = 2; port = (SlotPort 2); ip = $reapIp })
+$evPathR = Join-Path $st 'recovery-events.jsonl'
+$evLenR = 0
+if (Test-Path -LiteralPath $evPathR) { $evLenR = (Get-Item -LiteralPath $evPathR).Length }
+$rcReap = Invoke-Reap
+$sRp2 = Get-Slot 2
+$claimDeadGone = -not (Test-Path -LiteralPath (Join-Path $claimsDir 'deadinst.json'))
+$egDeadGone = -not (Test-Path -LiteralPath $egDeadFile)
+$burnUsed = @($sRp2.burned | Where-Object { [string]$_.ip -eq $reapIp -and [string]$_.reason -eq 'used' }).Count
+$evDeltaR = ''
+if (Test-Path -LiteralPath $evPathR) { $evAllR = [IO.File]::ReadAllText($evPathR, [Text.Encoding]::UTF8); if ($evAllR.Length -gt $evLenR) { $evDeltaR = $evAllR.Substring([int]$evLenR) } }
+Check 'reap de dono morto limpa claim/egress e queima o IP como used' ($rcReap -eq 0 -and $claimDeadGone -and $egDeadGone -and $null -eq $sRp2.owner -and $burnUsed -eq 1 -and (Test-IpBurnedInSlot $sRp2 $reapIp) -and $evDeltaR -like '*"type":"reap"*' -and $evDeltaR -like '*deadinst*' -and $evDeltaR -like '*owner-gone*') ('rc=' + $rcReap + ' claimGone=' + $claimDeadGone + ' egGone=' + $egDeadGone + ' owner=' + [string]$sRp2.owner + ' burn=' + $burnUsed + ' ev=' + $evDeltaR.Trim())
+
+$procLive = Get-Process -Id $PID
+$liveOwner = [ordered]@{ instance = 'liveinst'; kind = 'process'; pid = [int]$PID; ticks = [long]$procLive.StartTime.Ticks; name = [string]$procLive.ProcessName }
+$sLive = Get-Slot 3
+$sLive.ip = '2a09:5201:1:2::1'; $sLive.health = 'up'; $sLive.owner = $liveOwner; $sLive.burned = @(); Save-Slot $sLive
+$liveClaim = Join-Path $claimsDir 'liveinst.json'
+Write-Json $liveClaim ([ordered]@{ instance = 'liveinst'; slot = 3; port = (SlotPort 3); ip = [string]$sLive.ip; at = (Get-Date).AddHours(-3).ToString('o'); owner = $liveOwner })
+[void](Invoke-Reap)
+$sLive2 = Get-Slot 3
+Check 'reap poupa claim de dono vivo mesmo antigo' ((Test-Path -LiteralPath $liveClaim) -and [string]$sLive2.owner.instance -eq 'liveinst' -and @($sLive2.burned | Where-Object { [string]$_.ip -eq [string]$sLive2.ip -and [string]$_.reason -eq 'used' }).Count -eq 0) ('claim=' + (Test-Path -LiteralPath $liveClaim) + ' owner=' + [string]$sLive2.owner.instance)
+
+$badClaimR = Join-Path $claimsDir 'malformed.json'
+[IO.File]::WriteAllText($badClaimR, '{quebrado', $encChild)
+[void](Invoke-Reap)
+Check 'reap remove claim malformada' (-not (Test-Path -LiteralPath $badClaimR))
+Remove-Item -LiteralPath $liveClaim -Force -ErrorAction SilentlyContinue
+$sLiveCl = Get-Slot 3; $sLiveCl.owner = $null; Save-Slot $sLiveCl
+
+Write-Host 'grow atomico e args de filhos'
+$origEnsureBinsG = ${function:Ensure-Bins}
+$origWriteJsonG = ${function:Write-Json}
+$oldCountG = $Count; $oldMaxG = $Max
+$Count = 4; $Max = 5
+Write-Json $poolConfigFile ([ordered]@{ portBase = [int]$PortBase; count = 4; writtenAt = '2026-01-01T00:00:00.0000000Z' })
+$cfgGPrev = [IO.File]::ReadAllBytes($poolConfigFile)
+$script:growCalls = 0
+function Ensure-Bins { }
+function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
+  $script:growCalls++
+  return @{ ok = $false; reason = 'no trace'; slot = $n; ip = '' }
+}
+$rcGrowFail = Invoke-Grow
+$cfgGAfter = [IO.File]::ReadAllBytes($poolConfigFile)
+$cfgSame = ($cfgGAfter.Length -eq $cfgGPrev.Length)
+if ($cfgSame) { for ($i = 0; $i -lt $cfgGPrev.Length; $i++) { if ($cfgGAfter[$i] -ne $cfgGPrev[$i]) { $cfgSame = $false; break } } }
+Check 'grow que falha nao persiste count e tenta 3 vezes' ($rcGrowFail -eq 3 -and $script:growCalls -eq 3 -and $cfgSame) ('rc=' + $rcGrowFail + ' calls=' + $script:growCalls + ' same=' + $cfgSame)
+
+function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
+  $script:growCalls++
+  return @{ ok = $true; reason = ''; slot = $n; ip = ('2a09:5300:1:1::' + [string]$n); port = (SlotPort $n) }
+}
+function Write-Json([string]$path, $obj) {
+  if ($path -eq $poolConfigFile) { throw 'disk full (teste)' }
+  & $origWriteJsonG $path $obj
+}
+$script:growCalls = 0
+$evLenG = 0
+if (Test-Path -LiteralPath $evPathR) { $evLenG = (Get-Item -LiteralPath $evPathR).Length }
+$rcGrowCfg = Invoke-Grow
+$cfgGAfter2 = [IO.File]::ReadAllBytes($poolConfigFile)
+$cfgSame2 = ($cfgGAfter2.Length -eq $cfgGPrev.Length)
+if ($cfgSame2) { for ($i = 0; $i -lt $cfgGPrev.Length; $i++) { if ($cfgGAfter2[$i] -ne $cfgGPrev[$i]) { $cfgSame2 = $false; break } } }
+$evDeltaG = ''
+if (Test-Path -LiteralPath $evPathR) { $evAllG = [IO.File]::ReadAllText($evPathR, [Text.Encoding]::UTF8); if ($evAllG.Length -gt $evLenG) { $evDeltaG = $evAllG.Substring([int]$evLenG) } }
+$upProbeG = Lock-Pool 'up' 100
+$upFreeG = ($null -ne $upProbeG)
+if ($upProbeG) { $upProbeG.Dispose() }
+Check 'grow restaura config se a gravacao do count falha' ($rcGrowCfg -eq 3 -and $script:growCalls -eq 1 -and $cfgSame2 -and $evDeltaG -like '*grow-config-failed*' -and $upFreeG) ('rc=' + $rcGrowCfg + ' calls=' + $script:growCalls + ' same=' + $cfgSame2 + ' free=' + $upFreeG + ' ev=' + $evDeltaG.Trim())
+
+Set-Item -Path Function:\Write-Json -Value $origWriteJsonG
+$script:growCalls = 0
+$rcGrowOk = Invoke-Grow
+$cfgGNow = Read-Json $poolConfigFile
+Check 'grow so persiste count depois que o slot sobe' ($rcGrowOk -eq 0 -and $script:growCalls -eq 1 -and $null -ne $cfgGNow -and [int]$cfgGNow.count -eq 5 -and [int]$cfgGNow.portBase -eq [int]$PortBase) ('rc=' + $rcGrowOk + ' calls=' + $script:growCalls + ' count=' + $(if ($cfgGNow) { [string]$cfgGNow.count } else { '-' }))
+
+Set-Item -Path Function:\Write-Json -Value $origWriteJsonG
+Set-Item -Path Function:\Ensure-Bins -Value $origEnsureBinsG
+Set-Item -Path Function:\Start-Slot -Value $origStartSlot21
+$Count = $oldCountG; $Max = $oldMaxG
+
+$svMax = $Max; $svCount = $Count; $svPortBase = $PortBase; $svDedupeTries = $DedupeTries; $svHealthSec = $HealthSec
+$svLeaseMin = $LeaseMin; $svBurnedTtl = $BurnedTtlHours; $svWgDir = $WgDir; $svTraceUrl = $TraceUrl
+$svAllowWarp = $AllowWarpTunnel; $svForce = $Force
+$Max = 7; $Count = 2; $PortBase = 43000; $DedupeTries = 5; $HealthSec = 40; $LeaseMin = 12; $BurnedTtlHours = 50
+$WgDir = 'C:\wg dir'; $TraceUrl = 'https://example.test/trace'; $AllowWarpTunnel = [switch]$true; $Force = [switch]$true
+$args0 = Get-PoolChildArgs 'daemon' 0 'daemon'
+$args4 = Get-PoolChildArgs 'start' 4 ''
+$args0Ok = ($args0 -like ('* -File "' + $SelfPath + '" -Action daemon -Then daemon -State "' + $State + '" *') -and
+  $args0 -like '* -Max 7 *' -and $args0 -like '* -Count 2 *' -and $args0 -like '* -PortBase 43000 *' -and
+  $args0 -like '* -DedupeTries 5 *' -and $args0 -like '* -HealthSec 40 *' -and $args0 -like '* -LeaseMin 12 *' -and
+  $args0 -like '* -BurnedTtlHours 50 *' -and $args0 -like '* -WgDir "C:\wg dir" *' -and
+  $args0 -like '* -TraceUrl "https://example.test/trace" *' -and $args0 -like '* -AllowWarpTunnel*' -and
+  $args0 -like '* -Force*' -and $args0 -notlike '*-Slot *')
+$args4Ok = ($args4 -like '* -Action start -Slot 4 -State *' -and $args4 -notlike '*-Then *')
+Check 'Get-PoolChildArgs repassa todos os parametros' ($args0Ok -and $args4Ok) ('a0=' + $args0 + ' | a4=' + $args4)
+$Max = $svMax; $Count = $svCount; $PortBase = $svPortBase; $DedupeTries = $svDedupeTries; $HealthSec = $svHealthSec
+$LeaseMin = $svLeaseMin; $BurnedTtlHours = $svBurnedTtl; $WgDir = $svWgDir; $TraceUrl = $svTraceUrl
+$AllowWarpTunnel = $svAllowWarp; $Force = $svForce
+
+Write-Host 'log trim concorrente'
+$clog = Join-Path $childDir 'conc.jsonl'
+$initConc = @(1..120 | ForEach-Object { '{"n":' + $_ + '}' })
+[IO.File]::WriteAllLines($clog, [string[]]$initConc, $encChild)
+$appendBodyT = @'
+for ($i = 121; $i -le 180; $i++) {
+  Append-LineLocked __LOG__ ('{"n":' + $i + '}' + "`r`n") 3000
+  if (($i % 4) -eq 0) { Start-Sleep -Milliseconds 15 }
+}
+exit 0
+'@
+$appPath = New-WpoolChild 'appender.ps1' ($appendBodyT.Replace('__LOG__', (Quote-PsLit $clog)))
+$appProc = Start-WpoolChild $appPath
+$trimmedAny = $false
+for ($i = 0; $i -lt 5; $i++) {
+  Start-Sleep -Milliseconds 35
+  if (Limit-LogFile $clog 1 25) { $trimmedAny = $true }
+}
+$appCode = Wait-WpoolChild $appProc 30000
+$clLines = @()
+if (Test-Path -LiteralPath ($clog + '.1')) { $clLines += @(Read-LinesShared ($clog + '.1') 0 2000) }
+$clLines += @(Read-LinesShared $clog 0 2000)
+$clNums = @(); $clBad = 0
+foreach ($ln in $clLines) {
+  if (-not $ln -or -not $ln.Trim()) { continue }
+  try { $oCl = $ln | ConvertFrom-Json; $clNums += [int]$oCl.n } catch { $clBad++ }
+}
+$clSeqOk = ($clNums.Count -gt 25 -and $clBad -eq 0)
+for ($i = 1; $i -lt $clNums.Count; $i++) { if ($clNums[$i] -ne ($clNums[$i - 1] + 1)) { $clSeqOk = $false; break } }
+$clLast = 0; if ($clNums.Count -gt 0) { $clLast = $clNums[$clNums.Count - 1] }
+$clTmp = @(Get-ChildItem -LiteralPath $childDir -Filter 'conc.jsonl.*.tmp' -File -ErrorAction SilentlyContinue).Count
+$clLk = Lock-File ($clog + '.lock') 200
+$clLkFree = ($null -ne $clLk)
+if ($clLk) { $clLk.Dispose() }
+Check 'Limit-LogFile concorrente com append: linhas integras, sequencia continua e lock livre' ($trimmedAny -and $appCode -eq 0 -and $clBad -eq 0 -and $clSeqOk -and $clLast -eq 180 -and $clTmp -eq 0 -and $clLkFree) ('trim=' + $trimmedAny + ' app=' + $appCode + ' bad=' + $clBad + ' seq=' + $clSeqOk + ' last=' + $clLast + ' n=' + $clNums.Count + ' tmp=' + $clTmp + ' lk=' + $clLkFree + ' first=' + $(if ($clNums.Count -gt 0) { [string]$clNums[0] } else { '-' }) + ' err=' + (Get-WpoolChildErr $appPath))
+$evTxtCl = ''
+if (Test-Path -LiteralPath $evPathR) { $evTxtCl = [IO.File]::ReadAllText($evPathR, [Text.Encoding]::UTF8) }
+Check 'evento log-trimmed emitido no log de eventos' ($evTxtCl -like '*"type":"log-trimmed"*') ('eventsLen=' + $evTxtCl.Length)
+
+Remove-Item -LiteralPath $childDir -Recurse -Force -ErrorAction SilentlyContinue
 $WgDir = ''
 Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''

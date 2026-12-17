@@ -101,7 +101,25 @@ New-Item -ItemType Directory -Force -Path $Root, $QueueDir | Out-Null
 function Emit($Type, $Data) {
   $obj = [ordered]@{ timestamp=[DateTime]::UtcNow.ToString('o'); type=$Type; data=$Data }
   $line = (ConvertTo-Json -InputObject $obj -Compress -Depth 8) + [Environment]::NewLine
-  [IO.File]::AppendAllText($Events, $line, [Text.UTF8Encoding]::new($false))
+  $lockPath = $Events + '.lock'
+  $enc = [Text.UTF8Encoding]::new($false)
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    $lk = $null
+    try {
+      $end = (Get-Date).AddMilliseconds(1500)
+      while ($true) {
+        try { $lk = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); break }
+        catch [IO.IOException] { if ((Get-Date) -ge $end) { throw }; Start-Sleep -Milliseconds 25 }
+      }
+      [IO.File]::AppendAllText($Events, $line, $enc)
+      return
+    } catch {
+      if ($attempt -eq 2) { try { [Console]::Error.WriteLine('warn: event log append failed: ' + $_.Exception.Message) } catch { } }
+      else { Start-Sleep -Milliseconds 25 }
+    } finally {
+      if ($lk) { try { $lk.Dispose() } catch { } }
+    }
+  }
 }
 function Read-Queue {
   if (-not (Test-Path -LiteralPath $QueuePath)) { return ,@() }
