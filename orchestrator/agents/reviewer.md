@@ -1,12 +1,26 @@
 ---
 description: Revisa o diff em busca de regressões, bugs e riscos
 mode: subagent
+model: "opencode/deepseek-v4.1-flash-free#max"
 color: "#ef4444"
+steps: 6
 permissions:
   - action: edit
     resource: "*"
     effect: deny
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: "rea_*"
+    resource: "*"
+    effect: deny
+  - action: "openmotion_*"
+    resource: "*"
+    effect: deny
+  - action: "windows-mcp_*"
+    resource: "*"
+    effect: deny
+  - action: "browse_*"
     resource: "*"
     effect: deny
 ---

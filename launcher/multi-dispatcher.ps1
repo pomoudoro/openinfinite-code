@@ -138,7 +138,7 @@ function Rotate-Warp {
   return 1
 }
 function Invoke-PoolScript {
-  param([string]$Action, [string]$Instance = '', [int]$SlotNumber = 0)
+  param([string]$Action, [string]$Instance = '', [int]$SlotNumber = 0, [string]$Reason = '', [string]$Source = '')
   $rc = 1
   $oldEa = $ErrorActionPreference
   try {
@@ -146,6 +146,8 @@ function Invoke-PoolScript {
     $argv = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PoolScript,'-Action',$Action,'-State',$State)
     if ($Instance) { $argv += @('-Instance',$Instance) }
     if ($SlotNumber -gt 0) { $argv += @('-Slot',[string]$SlotNumber) }
+    if ($Reason) { $argv += @('-Reason',$Reason) }
+    if ($Source) { $argv += @('-Source',$Source) }
     & powershell.exe @argv 2>&1 | Out-Null
     $rc = $LASTEXITCODE
   } catch { $rc = 1 }
@@ -270,7 +272,7 @@ try {
             $beforeIp = [string]$w.ip
             $beforeSlot = [int]$w.slot
             $rc = 1
-            if ($beforeSlot -gt 0) { $rc = Invoke-PoolScript -Action 'rotate' -SlotNumber $beforeSlot }
+            if ($beforeSlot -gt 0) { $rc = Invoke-PoolScript -Action 'rotate' -SlotNumber $beforeSlot -Reason 'quota' -Source 'egress' }
             if ($rc -eq 0) {
               $claim = Read-PoolClaim $k
               if ($claim) {

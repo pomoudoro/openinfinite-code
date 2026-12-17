@@ -1,12 +1,26 @@
 ---
 description: Roda build e testes, lê artefatos e compara com a baseline
 mode: subagent
+model: "opencode/deepseek-v4.1-flash-free#max"
 color: "#eab308"
+steps: 8
 permissions:
   - action: edit
     resource: "*"
     effect: deny
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: "rea_*"
+    resource: "*"
+    effect: deny
+  - action: "openmotion_*"
+    resource: "*"
+    effect: deny
+  - action: "windows-mcp_*"
+    resource: "*"
+    effect: deny
+  - action: "browse_*"
     resource: "*"
     effect: deny
 ---

@@ -1,12 +1,23 @@
 ---
 description: Consulta documentação externa, APIs, versões e comportamento de plataforma
 mode: subagent
+model: "opencode/deepseek-v4.1-flash-free#max"
 color: "#06b6d4"
+steps: 6
 permissions:
   - action: edit
     resource: "*"
     effect: deny
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: "rea_*"
+    resource: "*"
+    effect: deny
+  - action: "openmotion_*"
+    resource: "*"
+    effect: deny
+  - action: "windows-mcp_*"
     resource: "*"
     effect: deny
 ---

@@ -435,11 +435,24 @@ Move-Item -LiteralPath $histKeep -Destination $histPath -Force
 Write-Host 'causa e contagem no launcher'
 Check 'launcher tem a linha de causa no console (T_ROTC)' ($launcherText -match 'set "T_ROTC=')
 Check 'pt.json traduz T_ROTC' ($ptText.Contains('"' + (([IO.File]::ReadAllLines($bat) | Where-Object { $_ -like 'set "T_ROTC=*' } | Select-Object -First 1) -replace '^set "T_ROTC=', '' -replace '"$', '' -replace '%%', '%') + '": "'))
-Check 'a rotacao passa causa, origem, padrao e contagem ao pool' ($launcherText -match "-Cause '%OC_WPCAUSE%' -Source '%OC_WPSRC%' -Matched '%OC_WPMATCH%' -Streak %QUOTA_STREAK%")
+Check 'a rotacao passa causa, origem, padrao e contagem ao pool' ($launcherText -match '-Cause "%OC_WPCAUSE%" -Source "%OC_WPSRC%" -Matched "%OC_WPMATCH%" -Streak %QUOTA_STREAK%')
 Check 'o vigia grava HIT|source|cause|matched' ($launcherText -match "HIT\|watcher\|")
 Check 'a retomada do Desktop grava a origem resume-api' ([IO.File]::ReadAllText((Join-Path $repo 'launcher\desktop-resume.ps1')) -match "HIT\|resume-api\|quota\|")
 Check 'WPOOL_DEDUPE_PREFIX tem 64 como padrao' ($launcherText -match '(?m)^set "WPOOL_DEDUPE_PREFIX=64"')
 Check 'o classificador nao roda por linha INFO/DEBUG' ($launcherText -match 'if\(\$tls -and \$l -match \$tls -and \$l -notmatch .level=\(INFO\|DEBUG\)')
+
+# ---- 15b. knobs do pool no Schema da TUI (persistem no config.json) ------------------------------
+Write-Host 'Schema do pool'
+$schemaTtl = "  S 'WPOOL_QUOTA_TTL_HOURS' 'Egress pool' 'Quota burn TTL (hours or auto)' 'ostring' '6' 'Hours (1-168) a free-limit-only exit stays in burned[]. auto uses the global TTL measured in pool\quota-calendar.json.' 'now'"
+Check 'Schema expoe WPOOL_QUOTA_TTL_HOURS (ostring, padrao 6)' ($launcherText.Contains($schemaTtl)) $schemaTtl
+$schemaHor = "  S 'WPOOL_EXHAUST_HORIZON_MIN' 'Egress pool' 'Exhaustion horizon (min)' 'int' 45 'With no fresh /64 available, if the next quota return is further than this horizon (min) the pool stops rotating (exit 9).' 'now' 1 1440"
+Check 'Schema expoe WPOOL_EXHAUST_HORIZON_MIN (int 45, faixa 1 1440)' ($launcherText.Contains($schemaHor)) $schemaHor
+$schemaWg = "  S 'WPOOL_WG_DIR' 'Egress pool' 'WireGuard pool folder' 'dir' '' 'Folder with the per-slot WireGuard .conf files (slotNN.conf, slotNN.<tag>.conf); empty = WARP only.' 'now'"
+Check 'Schema expoe WPOOL_WG_DIR (dir)' ($launcherText.Contains($schemaWg)) $schemaWg
+$schemaDryMin = "  S 'WPOOL_ROTATE_DRY_MIN' 'Egress pool' 'Rotation dry window (min)' 'int' 30 'Empirical gate: only quota/watcher rotations inside this window (min) are counted when deciding that the pool is dry.' 'now' 1 1440"
+Check 'Schema expoe WPOOL_ROTATE_DRY_MIN (int 30, faixa 1 1440)' ($launcherText.Contains($schemaDryMin)) $schemaDryMin
+$schemaDryTries = "  S 'WPOOL_ROTATE_DRY_TRIES' 'Egress pool' 'Rotation dry tries' 'int' 4 'How many of the last quota/watcher rotations in the window must all have found no fresh /64 before the pool stops rotating (exit 9).' 'now' 1 20"
+Check 'Schema expoe WPOOL_ROTATE_DRY_TRIES (int 4, faixa 1 20)' ($launcherText.Contains($schemaDryTries)) $schemaDryTries
 
 # ---- 16. escala para 24 slots (warp-pool 1.12) --------------------------------------------------
 Write-Host 'escala 24'
@@ -522,6 +535,521 @@ Check 'as descricoes novas estao nos 7 idiomas' ($langMissing.Count -eq 0) ($lan
 Check 'definicoes expoem as ondas de boot' ($launcherText -match "S 'WPOOL_BOOT_PARALLEL' 'Egress pool' 'Tunnels booted at once' 'int' 4 '[^']*' 'next launch' 1 8")
 Check 'definicoes expoem o paralelismo do status' ($launcherText -match "S 'WPOOL_STATUS_PARALLEL' 'Egress pool' 'Tunnels checked at once' 'int' 4 '[^']*' 'now' 1 8")
 
+# ---- 9. agentes do orquestrador (frontmatter V2 e matriz) --------------------------------------
+Write-Host 'agentes do orquestrador'
+$agentDir = Join-Path $repo 'orchestrator\agents'
+$agentPrimary = @('orchestrator', 'ask', 'debug')
+$agentSubs = @('builder', 'tester', 'reviewer', 'researcher', 'reverser', 'architect', 'optimizer')
+$agentExpected = @($agentPrimary + $agentSubs)
+$agentLegacy = @('prompt', 'permission', 'tools', 'temperature', 'maxSteps', 'disable')
+$agentMismatch = @()
+$agentLegacyHits = @()
+$agentPermIssues = @()
+
+function Get-AgentFrontmatter([string]$path) {
+  $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+  if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+  $m = [regex]::Match($raw, '\A---\r?\n([\s\S]*?)\r?\n---\r?\n')
+  if (-not $m.Success) { return $null }
+  return $m.Groups[1].Value
+}
+function Test-AgentPerm([string]$fm, [string]$action, [string]$resource, [string]$effect) {
+  $pat = '(?m)^\s*-\s*action:\s*"?([^"\r\n]+?)"?\s*\r?\n\s*resource:\s*"?([^"\r\n]+?)"?\s*\r?\n\s*effect:\s*(\w+)'
+  foreach ($m in [regex]::Matches($fm, $pat)) {
+    if ($m.Groups[1].Value.Trim() -eq $action -and $m.Groups[2].Value.Trim() -eq $resource -and $m.Groups[3].Value.Trim() -eq $effect) { return $true }
+  }
+  return $false
+}
+
+foreach ($name in $agentExpected) {
+  $path = Join-Path $agentDir ($name + '.md')
+  if (-not (Test-Path -LiteralPath $path)) { $agentMismatch += ($name + ':missing'); continue }
+  $fm = Get-AgentFrontmatter $path
+  if (-not $fm) { $agentMismatch += ($name + ':nofrontmatter'); continue }
+  $isPrimary = ($agentPrimary -contains $name)
+  $wantMode = if ($isPrimary) { 'primary' } else { 'subagent' }
+  if ($fm -notmatch ('(?m)^mode:\s*' + $wantMode + '\s*$')) { $agentMismatch += ($name + ':mode') }
+  $wantModel = if ($isPrimary) { 'opencode/deepseek-v4.1-flash-free#max' } else { 'opencode/deepseek-v4.1-flash-free#max' }
+  if ($fm -notmatch ('(?m)^model:\s*"?' + [regex]::Escape($wantModel) + '"?\s*$')) { $agentMismatch += ($name + ':model') }
+  if ($fm -notmatch '(?m)^description:\s*\S') { $agentMismatch += ($name + ':description') }
+  if ($fm -notmatch '(?m)^permissions:\s*$') { $agentMismatch += ($name + ':permissions') }
+  if (-not $isPrimary -and $fm -notmatch '(?m)^steps:\s*[1-9][0-9]*\s*$') { $agentMismatch += ($name + ':steps') }
+  foreach ($k in $agentLegacy) {
+    if ($fm -match ('(?m)^' + $k + ':')) { $agentLegacyHits += ($name + ':' + $k) }
+  }
+  $denyAll = @('rea_*', 'openmotion_*', 'windows-mcp_*', 'browse_*')
+  if ($name -eq 'researcher') { $denyAll = @('rea_*', 'openmotion_*', 'windows-mcp_*') }
+  elseif ($name -eq 'reverser') { $denyAll = @('openmotion_*', 'windows-mcp_*', 'browse_*') }
+  elseif ($name -eq 'debug') { $denyAll = @('rea_*', 'openmotion_*') }
+  foreach ($act in $denyAll) {
+    if (-not (Test-AgentPerm $fm $act '*' 'deny')) { $agentPermIssues += ($name + ':deny ' + $act) }
+  }
+  $allowed = @()
+  if ($name -eq 'researcher') { $allowed += 'browse_*' }
+  if ($name -eq 'reverser') { $allowed += 'rea_*' }
+  if ($name -eq 'debug') { $allowed += @('browse_*', 'windows-mcp_*') }
+  foreach ($act in $allowed) {
+    if (Test-AgentPerm $fm $act '*' 'deny') { $agentPermIssues += ($name + ':deny indevido ' + $act) }
+  }
+}
+
+$orchPath = Join-Path $agentDir 'orchestrator.md'
+$orchFm = Get-AgentFrontmatter $orchPath
+$orchText = [IO.File]::ReadAllText($orchPath, [Text.Encoding]::UTF8)
+$orchMatrix = @('explore', 'builder', 'tester', 'reverser', 'reviewer', 'researcher', 'architect', 'optimizer', 'general')
+$orchMissing = @()
+foreach ($sub in $orchMatrix) {
+  if (-not (Test-AgentPerm $orchFm 'subagent' $sub 'allow')) { $orchMissing += ('allow:' + $sub) }
+  if ($orchText -notmatch ('\|\s*`' + [regex]::Escape($sub) + '`')) { $orchMissing += ('matriz:' + $sub) }
+}
+
+Check 'frontmatter V2 e modelos dos agentes' ($agentMismatch.Count -eq 0) ($agentMismatch -join ' ')
+Check 'sem campos legados nos agentes' ($agentLegacyHits.Count -eq 0) ($agentLegacyHits -join ' ')
+Check 'permissoes MCP por agente conforme a matriz' ($agentPermIssues.Count -eq 0) ($agentPermIssues -join ' ')
+Check 'orquestrador permite subagentes e matriz cobre todos' ($orchMissing.Count -eq 0) ($orchMissing -join ' ')
+Check 'nenhum agente ds-* no repo' (@(Get-ChildItem -LiteralPath $agentDir -Filter 'ds*.md' -File).Count -eq 0)
+Check 'AGENTS.md existe e aponta os testes' ((Test-Path -LiteralPath (Join-Path $repo 'AGENTS.md')) -and ([IO.File]::ReadAllText((Join-Path $repo 'AGENTS.md'), [Text.Encoding]::UTF8).Contains('tests\run-tests.ps1')))
+$orchReadme = [IO.File]::ReadAllText((Join-Path $repo 'orchestrator\README.md'), [Text.Encoding]::UTF8)
+Check 'README do orquestrador cobre os novos agentes' ($orchReadme.Contains('architect') -and $orchReadme.Contains('optimizer') -and $orchReadme.Contains('opencode/deepseek-v4.1-flash-free#max'))
+
+# ---- 17. queima por motivo (quota x saida morta) ------------------------------------------------
+Write-Host 'queima por motivo'
+$BurnedTtlHours = 72
+$QuotaTtlHours = 6
+$sBm = Get-Slot 4
+$sBm.burned = @()
+$nowBm = Get-Date
+Add-Burned $sBm '2a09:bac5:f41:297d::422:a1' 'quota'
+Add-Burned $sBm '2a09:bac5:f41:297d::422:a2' 'dead'
+Add-Burned $sBm '2a09:bac5:f41:297d::422:a3' 'used'
+$rq = [string]$sBm.burned[0].reason
+$rd = [string]$sBm.burned[1].reason
+$hq = ([DateTime]::Parse([string]$sBm.burned[0].until) - $nowBm).TotalHours
+$hd = ([DateTime]::Parse([string]$sBm.burned[1].until) - $nowBm).TotalHours
+Check 'Add-Burned grava o motivo na entrada' ($rq -eq 'quota' -and $rd -eq 'dead' -and [string]$sBm.burned[2].reason -eq 'used') ($rq + '/' + $rd)
+Check 'quota usa WPOOL_QUOTA_TTL_HOURS (6 h)' ($hq -gt 5.9 -and $hq -lt 6.1) ([string]$hq)
+Check 'dead e used usam WPOOL_BURNED_TTL_HOURS (72 h)' ($hd -gt 71.9 -and $hd -lt 72.1 -and (([DateTime]::Parse([string]$sBm.burned[2].until) - $nowBm).TotalHours -gt 71.8)) ([string]$hd)
+Save-Slot $sBm
+$sBm2 = Get-Slot 4
+Check 'slot.json preserva o motivo' ((([string]$sBm2.burned[0].reason) -eq 'quota')) ([string]$sBm2.burned[0].reason)
+$sGi = Get-Slot 4
+$sGi.burned = @(
+  [ordered]@{ ip = '2a09:bac5:f41:297d::422:b1'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(-1).ToString('o'); reason = 'quota' },
+  [ordered]@{ ip = '2a09:bac5:f41:297d::422:b2'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o'); reason = 'dead' },
+  [ordered]@{ ip = '2a09:bac5:f41:297d::422:b3'; at = (Get-Date).AddHours(-7).ToString('o'); until = (Get-Date).AddHours(65).ToString('o') }
+)
+$gi = @(Get-BurnedIps $sGi)
+Check 'Get-BurnedIps respeita o until: quota expirada some, dead fica' ((-not ($gi -contains '2a09:bac5:f41:297d::422:b1')) -and ($gi -contains '2a09:bac5:f41:297d::422:b2')) ($gi -join ',')
+Check 'entrada legada sem reason e tratada como dead' ($gi -contains '2a09:bac5:f41:297d::422:b3') ($gi -join ',')
+Add-Burned $sGi '2a09:bac5:f41:297d::422:b4' 'dead'
+Check 'Add-Burned aceita slot com entrada legada sem reason' (@($sGi.burned | Where-Object { $_.ip -eq '2a09:bac5:f41:297d::422:b3' }).Count -eq 1)
+$cfgTest = Join-Path $st 'config.json'
+$encBm = New-Object Text.UTF8Encoding($false)
+[IO.File]::WriteAllText($cfgTest, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":999}}', $encBm)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_QUOTA_TTL_HOURS acima de 168 vira 168' ($QuotaTtlHours -eq 168) ([string]$QuotaTtlHours)
+[IO.File]::WriteAllText($cfgTest, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":0}}', $encBm)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_QUOTA_TTL_HOURS abaixo de 1 vira 1' ($QuotaTtlHours -eq 1) ([string]$QuotaTtlHours)
+Remove-Item -LiteralPath $cfgTest -Force -ErrorAction SilentlyContinue
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_QUOTA_TTL_HOURS padrao e 6' ($QuotaTtlHours -eq 6) ([string]$QuotaTtlHours)
+$batBm = [IO.File]::ReadAllText($bat)
+Check 'launcher nao tem mais teto 16 em WPOOL_COUNT' (-not ($batBm -match 'call :numcfg WPOOL_COUNT 4 16'))
+Check 'launcher nao tem mais teto 16 em WPOOL_MAX' (-not ($batBm -match 'call :numcfg WPOOL_MAX 8 16'))
+Check 'launcher aceita WPOOL_COUNT e WPOOL_MAX ate 32 nas duas passagens' (([regex]::Matches($batBm, 'call :numcfg WPOOL_COUNT 4 32')).Count -eq 2 -and ([regex]::Matches($batBm, 'call :numcfg WPOOL_MAX 8 32')).Count -eq 2)
+$dispBm = [IO.File]::ReadAllText((Join-Path $repo 'launcher\multi-dispatcher.ps1'))
+Check 'dispatcher passa -Reason quota no rotate de quota' ($dispBm -match 'Invoke-PoolScript -Action ''rotate'' -SlotNumber \$beforeSlot -Reason ''quota'' -Source ''egress''')
+Check 'dispatcher nao passa motivo no rotate de preflight' (-not ($dispBm -match 'Invoke-PoolScript -Action ''rotate'' -SlotNumber \(\[int\]\$w\.slot\) -Reason'))
+
+# ---- 18. calendario de quota (v1.14) ----------------------------------------------------------
+Write-Host 'calendario de quota'
+function CalLine([DateTime]$at, [string]$bp, [string]$ap, [int]$lived, [string]$cause = '__omit__', [int]$swap = 0) {
+  $o = [ordered]@{ at = $at.ToUniversalTime().ToString('o'); slot = 1; ok = $true; beforePrefix = $bp; afterPrefix = $ap; livedSec = $lived }
+  if ($cause -ne '__omit__') { $o['cause'] = $cause }
+  if ($swap -gt 0) { $o['swap'] = $swap }
+  return (ConvertTo-Json -Compress -InputObject $o)
+}
+function Write-CalLines([string[]]$lines) {
+  [IO.File]::WriteAllLines((Join-Path $poolDir 'rotation-history.jsonl'), $lines, (New-Object Text.UTF8Encoding($false)))
+  $script:quotaCal = $null
+}
+function New-CalSamplesHistory([int[]]$deltas) {
+  $base = [DateTime]::Parse('2026-12-02T00:00:00Z').ToUniversalTime()
+  $x = '2a09:feed:0:0'
+  $p = '2a09:cccc:3:3'
+  $step = 20000
+  foreach ($d in $deltas) { if (([int]$d + 20000) -gt $step) { $step = [int]$d + 20000 } }
+  $out = New-Object Collections.Generic.List[string]
+  for ($i = 0; $i -lt $deltas.Count; $i++) {
+    $hitAt = $base.AddSeconds(($i + 1) * $step)
+    $d = [int]$deltas[$i]
+    $out.Add((CalLine ($hitAt.AddSeconds(-20)) $x $p -1))
+    $out.Add((CalLine $hitAt $p $x 30 'quota'))
+    $out.Add((CalLine ($hitAt.AddSeconds(10)) $x $p -1))
+    $out.Add((CalLine ($hitAt.AddSeconds($d + 600)) $p $x 600 'dead'))
+  }
+  return [string[]]$out
+}
+$t0Cal = [DateTime]::Parse('2026-12-01T12:00:00Z').ToUniversalTime()
+$calX = '2a09:ffff:9:9'
+$calA = @('2a09:aaaa:1:1', '2a09:bbbb:2:2', '2a09:dddd:4:4', '2a09:eeee:5:5', '2a09:9999:7:7', '2a09:8888:8:8', '2a09:1111:6:6')
+$calLines = @(
+  (CalLine ($t0Cal.AddSeconds(0)) $calA[0] $calX 30 'quota'),
+  (CalLine ($t0Cal.AddSeconds(60)) $calX $calA[0] -1),
+  (CalLine ($t0Cal.AddSeconds(3600)) $calA[0] $calX 600 'dead'),
+  (CalLine ($t0Cal.AddSeconds(4000)) $calA[1] $calX 10 'quota'),
+  (CalLine ($t0Cal.AddSeconds(5000)) $calA[2] $calX 15 'quota' 2),
+  (CalLine ($t0Cal.AddSeconds(5600)) $calX $calA[2] -1),
+  (CalLine ($t0Cal.AddSeconds(9000)) $calA[2] $calX 600 'dead'),
+  (CalLine ($t0Cal.AddSeconds(9500)) $calA[3] $calX 20 'dead'),
+  (CalLine ($t0Cal.AddSeconds(10000)) $calX $calA[3] -1),
+  (CalLine ($t0Cal.AddSeconds(13000)) $calA[3] $calX 600 'dead'),
+  (CalLine ($t0Cal.AddSeconds(14000)) $calA[4] $calX 25 'quota'),
+  (CalLine ($t0Cal.AddSeconds(21000)) $calA[4] $calX 600 'dead'),
+  (CalLine ($t0Cal.AddSeconds(25000)) $calA[5] $calX 20 'quota'),
+  (CalLine ($t0Cal.AddSeconds(25010)) $calX $calA[5] -1),
+  (CalLine ($t0Cal.AddSeconds(25500)) $calA[5] $calX 600 'dead'),
+  (CalLine ($t0Cal.AddSeconds(30000)) $calA[6] $calX 5),
+  (CalLine ($t0Cal.AddSeconds(30010)) $calX $calA[6] -1),
+  (CalLine ($t0Cal.AddSeconds(33000)) $calA[6] $calX 600 'dead')
+)
+Write-CalLines $calLines
+$calResA = Update-QuotaCalendar 8
+$prefA = $calResA.prefixes[$calA[0]]
+Check 'calendario: par hit->revive casa e mede o intervalo' ([int]$prefA.samples -eq 1 -and [double]$prefA.p10Sec -eq 3000 -and [double]$prefA.medianSec -eq 3000 -and [double]$prefA.minSec -eq 3000 -and [double]$prefA.maxSec -eq 3000 -and [int]$prefA.hits -eq 1 -and [int]$prefA.censored -eq 0 -and [string]$prefA.lastHitAt -ne '' -and [string]$prefA.lastReviveAt -ne '') ($prefA | ConvertTo-Json -Compress)
+$prefB0 = $calResA.prefixes[$calA[1]]
+Check 'calendario: hit sem revive nao casa (censored de diagnostico)' ([int]$prefB0.samples -eq 0 -and [int]$prefB0.hits -eq 1 -and [int]$prefB0.censored -eq 1 -and [double]$prefB0.p10Sec -eq -1) ($prefB0 | ConvertTo-Json -Compress)
+$prefD = $calResA.prefixes[$calA[2]]
+Check 'calendario: linha com swap e descartada do pareamento' ([int]$prefD.samples -eq 0 -and [int]$prefD.hits -eq 0) ($prefD | ConvertTo-Json -Compress)
+$prefE = $calResA.prefixes[$calA[3]]
+Check 'calendario: cause fora de quota/watcher nao e hit' ([int]$prefE.hits -eq 0 -and [int]$prefE.samples -eq 0) ($prefE | ConvertTo-Json -Compress)
+$prefG = $calResA.prefixes[$calA[4]]
+Check 'calendario: colisao (before repetido sem after) descarta o par' ([int]$prefG.samples -eq 0 -and [int]$prefG.hits -eq 1 -and [int]$prefG.censored -eq 1) ($prefG | ConvertTo-Json -Compress)
+$prefH = $calResA.prefixes[$calA[5]]
+Check 'calendario: intervalo nao positivo e descartado' ([int]$prefH.samples -eq 0 -and [int]$prefH.hits -eq 1) ($prefH | ConvertTo-Json -Compress)
+$prefI = $calResA.prefixes[$calA[6]]
+Check 'calendario: linha sem cause entra como hit' ([int]$prefI.samples -eq 1 -and [double]$prefI.p10Sec -eq 2400) ($prefI | ConvertTo-Json -Compress)
+Check 'calendario: global soma amostras e conta censored' ([int]$calResA.global.samples -eq 2 -and [int]$calResA.global.hits -eq 5 -and [int]$calResA.global.censored -eq 3 -and [int]$calResA.historyLines -eq 18 -and [int]$calResA.version -eq 1 -and [int]$calResA.quickSec -eq 120 -and [int]$calResA.goodSec -eq 300) ([string]$calResA.global.samples + '/' + [string]$calResA.global.hits + '/' + [string]$calResA.global.censored)
+Check 'calendario: global com menos de 8 amostras nao publica ttl' ([int]$calResA.global.ttlHours -eq -1) ([string]$calResA.global.ttlHours)
+
+$calDeltas = @(10800, 12000, 13000, 14000, 15000, 16000, 17000, 18000)
+$calBLines = @(New-CalSamplesHistory $calDeltas)
+Write-CalLines $calBLines
+$calResB = Update-QuotaCalendar 8
+$prefCalB = $calResB.prefixes['2a09:cccc:3:3']
+Check 'calendario: P10 e mediana na amostra conhecida' ([int]$prefCalB.samples -eq 8 -and [double]$prefCalB.p10Sec -eq 10800 -and [double]$prefCalB.medianSec -eq 15000 -and [double]$prefCalB.minSec -eq 10800 -and [double]$prefCalB.maxSec -eq 18000 -and [int]$prefCalB.hits -eq 8 -and [int]$prefCalB.censored -eq 0) ($prefCalB | ConvertTo-Json -Compress)
+Check 'calendario: global usa mediana e publica ttlHours com >= 8 amostras' ([int]$calResB.global.samples -eq 8 -and [double]$calResB.global.p10Sec -eq 10800 -and [double]$calResB.global.medianSec -eq 15000 -and [int]$calResB.global.ttlHours -eq 4) ($calResB.global | ConvertTo-Json -Compress)
+
+$calFileT = Join-Path $poolDir 'quota-calendar.json'
+$calRawObj = Read-Json $calFileT
+$rePrefs = Get-CalField $calRawObj 'prefixes'
+$rePref = Get-CalField $rePrefs '2a09:cccc:3:3'
+$reGlob = Get-CalField $calRawObj 'global'
+Check 'quota-calendar.json e gravado e relido com os mesmos valores' ((Test-Path -LiteralPath $calFileT) -and $null -ne $calRawObj -and [int](Get-CalField $calRawObj 'version') -eq 1 -and [int](Get-CalField $calRawObj 'historyLines') -eq 32 -and [int](Get-CalField $reGlob 'samples') -eq 8 -and [double](Get-CalField $reGlob 'p10Sec') -eq 10800 -and [double](Get-CalField $reGlob 'medianSec') -eq 15000 -and [int](Get-CalField $reGlob 'ttlHours') -eq 4 -and [int](Get-CalField $reGlob 'hits') -eq 8 -and [int](Get-CalField $reGlob 'censored') -eq 0 -and [int](Get-CalField $rePref 'samples') -eq 8 -and [double](Get-CalField $rePref 'p10Sec') -eq 10800) ([string](Get-CalField $reGlob 'samples'))
+$script:quotaCal = $null
+$calReload = Get-QuotaCalendar
+$rlGlob = Get-CalField $calReload 'global'
+Check 'Get-QuotaCalendar rele o calendario gravado quando historyLines confere' ([int](Get-CalField $rlGlob 'samples') -eq 8 -and [int](Get-CalField $rlGlob 'ttlHours') -eq 4 -and [string](Get-CalField $calReload 'generatedAt') -eq [string](Get-CalField $calRawObj 'generatedAt')) ([string](Get-CalField $rlGlob 'ttlHours'))
+
+# Throttle: same line count -> returns the stored calendar untouched; +50 lines -> recalculates.
+$calObjT = Read-Json $calFileT
+$calObjT.generatedAt = '2000-01-01T00:00:00.0000000Z'
+Write-Json $calFileT $calObjT
+$script:quotaCal = $null
+$histT = Join-Path $poolDir 'rotation-history.jsonl'
+$linesBeforeT = @([IO.File]::ReadAllLines($histT) | Where-Object { $_.Trim() }).Count
+$gotSame = Get-QuotaCalendar
+$afterSame = Read-Json $calFileT
+$sameOk = ([string](Get-CalField $gotSame 'generatedAt') -eq '2000-01-01T00:00:00.0000000Z') -and ([string](Get-CalField $afterSame 'generatedAt') -eq '2000-01-01T00:00:00.0000000Z') -and ([int](Get-CalField $afterSame 'historyLines') -eq $linesBeforeT)
+$allT = New-Object Collections.Generic.List[string]
+foreach ($ln in [IO.File]::ReadAllLines($histT)) { if ($ln.Trim()) { $allT.Add($ln) } }
+for ($i = 0; $i -lt 50; $i++) { $allT.Add('{}') }
+[IO.File]::WriteAllLines($histT, [string[]]$allT, (New-Object Text.UTF8Encoding($false)))
+$script:quotaCal = $null
+$gotAfterT = Get-QuotaCalendar
+$afterDiffT = Read-Json $calFileT
+$gAfterT = Get-CalField $gotAfterT 'global'
+$recalcOk = ([int](Get-CalField $gotAfterT 'historyLines') -eq ($linesBeforeT + 50)) -and ([int](Get-CalField $afterDiffT 'historyLines') -eq ($linesBeforeT + 50)) -and ([string](Get-CalField $gotAfterT 'generatedAt') -ne '2000-01-01T00:00:00.0000000Z') -and ([int](Get-CalField $gAfterT 'samples') -eq 8) -and ([int](Get-CalField $gAfterT 'ttlHours') -eq 4)
+Check 'Get-QuotaCalendar so recalcula com diferenca >= 50 linhas' ($sameOk -and $recalcOk) ('same=' + $sameOk + ' recalc=' + $recalcOk)
+
+$cfgCal = Join-Path $st 'config.json'
+$encCal = New-Object Text.UTF8Encoding($false)
+[IO.File]::WriteAllText($cfgCal, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":"auto"}}', $encCal)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_QUOTA_TTL_HOURS=auto ativa o modo auto sem quebrar o parse' ($QuotaTtlAuto -eq $true -and $QuotaTtlHours -eq 6) ([string]$QuotaTtlAuto + '/' + [string]$QuotaTtlHours)
+$script:quotaCal = $null
+Check 'auto com samples >= 8 devolve o TTL aprendido (4 h)' ((Get-QuotaTtlHours) -eq 4) ([string](Get-QuotaTtlHours))
+Write-CalLines $calLines
+$null = Update-QuotaCalendar 8
+Check 'auto com amostra insuficiente volta ao fixo 6' ((Get-QuotaTtlHours) -eq 6) ([string](Get-QuotaTtlHours))
+Write-CalLines $calBLines
+$BurnedTtlHours = 72
+$null = Update-QuotaCalendar 8
+$BurnedTtlHours = 2
+Check 'auto respeita o teto BurnedTtlHours' ((Get-QuotaTtlHours) -eq 2) ([string](Get-QuotaTtlHours))
+$BurnedTtlHours = 72
+$deltasBig = @(720000, 720000, 720000, 720000, 720000, 720000, 720000, 720000)
+Write-CalLines @(New-CalSamplesHistory $deltasBig)
+$BurnedTtlHours = 1000000
+$calBig = Update-QuotaCalendar 8
+Check 'auto respeita o clamp de 168 h' ([int]$calBig.global.ttlHours -eq 200 -and (Get-QuotaTtlHours) -eq 168) ([string]$calBig.global.ttlHours + '/' + [string](Get-QuotaTtlHours))
+$BurnedTtlHours = 72
+[IO.File]::WriteAllText($cfgCal, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":6}}', $encCal)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_QUOTA_TTL_HOURS=6 numerico fica no modo fixo' ($QuotaTtlAuto -eq $false -and $QuotaTtlHours -eq 6 -and (Get-QuotaTtlHours) -eq 6) ([string]$QuotaTtlAuto + '/' + [string](Get-QuotaTtlHours))
+
+$sDed = Get-Slot 3
+$sDed.burned = @()
+Add-Burned $sDed '2a09:dead:1:1::1' 'dead'
+$tLongDed = [DateTime]::Parse([string]$sDed.burned[0].until)
+Add-Burned $sDed '2a09:dead:1:1::1' 'quota'
+$tShortDed = [DateTime]::Parse([string]$sDed.burned[0].until)
+$rShortDed = [string]$sDed.burned[0].reason
+Add-Burned $sDed '2a09:dead:1:1::1' 'dead'
+$tAfterDed = [DateTime]::Parse([string]$sDed.burned[0].until)
+Check 'Add-Burned encurta until de entrada existente e troca o reason' ($tShortDed -lt $tLongDed -and (($tLongDed - $tShortDed).TotalHours -gt 60) -and $rShortDed -eq 'quota' -and @($sDed.burned).Count -eq 1) ([string](($tLongDed - $tShortDed).TotalHours) + 'h ' + $rShortDed)
+Check 'Add-Burned nunca alonga until de entrada existente' ([Math]::Abs(($tAfterDed - $tShortDed).TotalHours) -lt 0.01 -and [string]$sDed.burned[0].reason -eq 'quota' -and @($sDed.burned).Count -eq 1) ([string](($tAfterDed - $tShortDed).TotalHours) + 'h ' + [string]$sDed.burned[0].reason)
+
+[IO.File]::WriteAllText($cfgCal, '{"settings":{"WPOOL_QUOTA_TTL_HOURS":"auto"}}', $encCal)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Write-CalLines $calBLines
+$null = Update-QuotaCalendar 8
+Write-PoolStatus @()
+$pstCal = Read-Json (Join-Path $poolDir 'pool-status.json')
+Check 'pool-status publica quotaTtlHours e quotaSamples' ($pstCal -and [int]$pstCal.quotaTtlHours -eq 4 -and [int]$pstCal.quotaSamples -eq 8) ([string]$pstCal.quotaTtlHours + '/' + [string]$pstCal.quotaSamples)
+Remove-Item -LiteralPath $cfgCal -Force -ErrorAction SilentlyContinue
+
+# ---- 19. parada por exaustao (v1.15) ----------------------------------------------------------
+Write-Host 'parada por exaustao'
+foreach ($sn in @(Get-SlotNumbers)) {
+  Remove-Item -LiteralPath (SlotDir $sn) -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $poolDir ((SlotName $sn) + '.lock')) -Force -ErrorAction SilentlyContinue
+}
+function ExBurn([string]$ip, [string]$reason, [int]$minutes) {
+  return [pscustomobject]@{ ip = $ip; at = (Get-Date).ToString('o'); until = (Get-Date).AddMinutes($minutes).ToString('o'); reason = $reason }
+}
+function Set-ExSlot([int]$n, [string]$ip, $burned = @()) {
+  $s = Get-Slot $n
+  $s.ip = $ip; $s.health = 'up'; $s.colo = 'GRU'; $s.warp = 'on'; $s.pid = 4242; $s.owner = $null
+  $s.burned = @($burned)
+  Save-Slot $s
+}
+$exIpA = '2a09:f001:1:1::1'
+$exIpB = '2a09:f002:2:2::1'
+
+Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 120))
+Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 180))
+$ex1 = Test-PoolExhausted
+$ex1NextOk = $false
+try { $ex1NextOk = ([DateTime]::Parse([string]$ex1.nextFreeAt)).ToUniversalTime() -gt (Get-Date).ToUniversalTime().AddMinutes(45) } catch { }
+Check 'exaustao: tudo queimado e proxima quota longe -> next-too-far' ([bool]$ex1.exhausted -eq $true -and [string]$ex1.why -eq 'next-too-far' -and [int]$ex1.available -eq 0 -and [string]$ex1.nextFreeAt -ne '' -and $ex1NextOk) ($ex1 | ConvertTo-Json -Compress)
+
+Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'dead' 600), (ExBurn $exIpA 'quota' -5))
+Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'dead' 600))
+$ex2 = Test-PoolExhausted
+Check 'exaustao: sem quota viva e sem /64 livre -> all-burned' ([bool]$ex2.exhausted -eq $true -and [string]$ex2.why -eq 'all-burned' -and [int]$ex2.available -eq 0 -and [string]$ex2.nextFreeAt -eq '') ($ex2 | ConvertTo-Json -Compress)
+
+Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 180))
+Set-ExSlot 2 $exIpB @()
+$ex3 = Test-PoolExhausted
+Check 'exaustao: um /64 livre -> nao exausto' ([bool]$ex3.exhausted -eq $false -and [int]$ex3.available -eq 1 -and [string]$ex3.why -eq '') ($ex3 | ConvertTo-Json -Compress)
+
+Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 10))
+Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 20))
+$ex4 = Test-PoolExhausted
+$ex4NextOk = $false
+try { $ex4NextOk = ([DateTime]::Parse([string]$ex4.nextFreeAt)).ToUniversalTime() -le (Get-Date).ToUniversalTime().AddMinutes(45) } catch { }
+Check 'exaustao: proxima quota dentro do horizonte -> nao exausto' ([bool]$ex4.exhausted -eq $false -and [int]$ex4.available -eq 0 -and [string]$ex4.why -eq '' -and [string]$ex4.nextFreeAt -ne '' -and $ex4NextOk) ($ex4 | ConvertTo-Json -Compress)
+
+Set-ExSlot 1 $exIpA @((ExBurn $exIpA 'quota' 120))
+Set-ExSlot 2 $exIpB @((ExBurn $exIpB 'quota' 180))
+Write-PoolStatus @(Get-AllSlots)
+$pstEx = Read-Json (Join-Path $poolDir 'pool-status.json')
+$pstExOk = ($null -ne $pstEx -and $null -ne $pstEx.PSObject.Properties['exhausted'] -and $null -ne $pstEx.PSObject.Properties['nextFreeAt'] -and $null -ne $pstEx.PSObject.Properties['available64'])
+Check 'pool-status publica exhausted, nextFreeAt e available64' ($pstExOk -and [bool]$pstEx.exhausted -eq $true -and [int]$pstEx.available64 -eq 0 -and [string]$pstEx.nextFreeAt -ne '') ([string]$pstEx.exhausted + '/' + [string]$pstEx.nextFreeAt + '/' + [string]$pstEx.available64)
+
+$cfgEx = Join-Path $st 'config.json'
+$encEx = New-Object Text.UTF8Encoding($false)
+[IO.File]::WriteAllText($cfgEx, '{"settings":{"WPOOL_EXHAUST_HORIZON_MIN":0}}', $encEx)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_EXHAUST_HORIZON_MIN abaixo de 1 vira 1' ($ExhaustHorizonMin -eq 1) ([string]$ExhaustHorizonMin)
+[IO.File]::WriteAllText($cfgEx, '{"settings":{"WPOOL_EXHAUST_HORIZON_MIN":99999}}', $encEx)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_EXHAUST_HORIZON_MIN acima de 1440 vira 1440' ($ExhaustHorizonMin -eq 1440) ([string]$ExhaustHorizonMin)
+Remove-Item -LiteralPath $cfgEx -Force -ErrorAction SilentlyContinue
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_EXHAUST_HORIZON_MIN padrao e 45' ($ExhaustHorizonMin -eq 45) ([string]$ExhaustHorizonMin)
+
+# ---- 19b. gate empirico de rotacao (v1.15): knobs e Test-RotateDry ------------------------------
+Write-Host 'gate empirico de rotacao'
+[IO.File]::WriteAllText($cfgEx, '{"settings":{"WPOOL_ROTATE_DRY_MIN":0,"WPOOL_ROTATE_DRY_TRIES":0}}', $encEx)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_ROTATE_DRY_MIN/TRIES abaixo de 1 viram 1' ($RotateDryMin -eq 1 -and $RotateDryTries -eq 1) ([string]$RotateDryMin + '/' + [string]$RotateDryTries)
+[IO.File]::WriteAllText($cfgEx, '{"settings":{"WPOOL_ROTATE_DRY_MIN":99999,"WPOOL_ROTATE_DRY_TRIES":99}}', $encEx)
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_ROTATE_DRY_MIN/TRIES acima do teto viram 1440/20' ($RotateDryMin -eq 1440 -and $RotateDryTries -eq 20) ([string]$RotateDryMin + '/' + [string]$RotateDryTries)
+Remove-Item -LiteralPath $cfgEx -Force -ErrorAction SilentlyContinue
+$env:WPOOL_LIB_ONLY = '1'
+. $poolScript -State $st -Action status
+$env:WPOOL_LIB_ONLY = ''
+Check 'WPOOL_ROTATE_DRY_MIN/TRIES padrao e 30/4' ($RotateDryMin -eq 30 -and $RotateDryTries -eq 4) ([string]$RotateDryMin + '/' + [string]$RotateDryTries)
+
+function DryJsonT([int]$minutesAgo, [bool]$ok, [string]$reason = 'watcher', [string]$before = 'fd00:1:2:3::1', [string]$after = 'fd00:9:9:9::9') {
+  return (ConvertTo-Json -Compress -InputObject ([ordered]@{
+    at = (Get-Date).ToUniversalTime().AddMinutes(-1 * $minutesAgo).ToString('o')
+    reason = $reason; ok = $ok; before = $before; after = $after
+  }))
+}
+function Write-DryHistT([string[]]$lines) {
+  [IO.File]::WriteAllLines((Join-Path $poolDir 'rotation-history.jsonl'), $lines, (New-Object Text.UTF8Encoding($false)))
+}
+$dryHistT = Join-Path $poolDir 'rotation-history.jsonl'
+$dryHistBakT = $null
+if (Test-Path -LiteralPath $dryHistT) { $dryHistBakT = [IO.File]::ReadAllText($dryHistT) }
+
+Write-DryHistT @((DryJsonT 1 $false), (DryJsonT 2 $false), (DryJsonT 3 $false), (DryJsonT 4 $false))
+$dryR1 = Test-RotateDry
+Check 'rotate-dry: 4 tentativas recentes sem /64 novo = dry' ([bool]$dryR1.dry -eq $true -and [int]$dryR1.tries -eq 4 -and [int]$dryR1.fresh -eq 0) ('dry=' + $dryR1.dry + ' tries=' + $dryR1.tries + ' fresh=' + $dryR1.fresh)
+
+Write-DryHistT @((DryJsonT 1 $false), (DryJsonT 2 $true 'watcher' 'fd00:1:2:3::1' 'fd00:2:2:3::1'), (DryJsonT 3 $false), (DryJsonT 4 $false))
+$dryR2 = Test-RotateDry
+Check 'rotate-dry: uma saida fresca entre as tentativas limpa o veredito' ([bool]$dryR2.dry -eq $false -and [int]$dryR2.fresh -eq 1) ('dry=' + $dryR2.dry + ' tries=' + $dryR2.tries + ' fresh=' + $dryR2.fresh)
+
+Write-DryHistT @((DryJsonT 1 $false), (DryJsonT 2 $false), (DryJsonT 3 $false))
+$dryR3 = Test-RotateDry
+Check 'rotate-dry: menos tentativas que o minimo nao e dry' ([bool]$dryR3.dry -eq $false -and [int]$dryR3.tries -eq 3) ('dry=' + $dryR3.dry + ' tries=' + $dryR3.tries + ' fresh=' + $dryR3.fresh)
+
+Write-DryHistT @((DryJsonT 180 $false), (DryJsonT 181 $false), (DryJsonT 182 $false), (DryJsonT 183 $false))
+$dryR4 = Test-RotateDry
+Check 'rotate-dry: tentativas fora da janela nao contam' ([bool]$dryR4.dry -eq $false -and [int]$dryR4.tries -eq 0) ('dry=' + $dryR4.dry + ' tries=' + $dryR4.tries + ' fresh=' + $dryR4.fresh)
+
+Write-DryHistT @((DryJsonT 1 $false 'boot'), (DryJsonT 2 $false 'boot'), (DryJsonT 3 $false 'boot'), (DryJsonT 4 $false 'boot'))
+$dryR5 = Test-RotateDry
+Check 'rotate-dry: motivo boot nao entra no gate' ([bool]$dryR5.dry -eq $false -and [int]$dryR5.tries -eq 0) ('dry=' + $dryR5.dry + ' tries=' + $dryR5.tries + ' fresh=' + $dryR5.fresh)
+
+if ($null -ne $dryHistBakT) { [IO.File]::WriteAllText($dryHistT, $dryHistBakT, (New-Object Text.UTF8Encoding($false))) }
+else { Remove-Item -LiteralPath $dryHistT -Force -ErrorAction SilentlyContinue }
+
+$batEx = [IO.File]::ReadAllText($bat)
+$reCap = 'set "OC_WPRC=0"\r?\n[^\r\n]*-File "%OC_POOL_STATE%\\warp-pool\.ps1" -Action rotate[^\r\n]*>nul 2>&1\r?\nset "OC_WPRC=%errorlevel%"\r?\nif "%OC_WPRC%"=="0" goto :vpn_run_pool_reread'
+Check 'launcher captura o errorlevel do rotate em OC_WPRC' ($batEx -match $reCap)
+$m9 = $batEx.IndexOf('if "%OC_WPRC%"=="9" goto :pool_exhausted')
+$mVer = $batEx.IndexOf('rotate gave no new IP; verifying the current exit')
+$hasQb = $batEx -match '(?m)^:pool_exhausted\r?$'
+Check 'launcher no exit 9 vai para pool_exhausted antes do verify' ($m9 -ge 0 -and $hasQb -and $mVer -ge 0 -and $m9 -lt $mVer) ('m9=' + $m9 + ' verify=' + $mVer + ' label=' + $hasQb)
+$reVer = 'call :log "warp pool: slot %OC_POOL_SLOT% rotate gave no new IP; verifying the current exit" vpn\r?\n"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\\warp-pool\.ps1" -Action verify -Slot %OC_POOL_SLOT% -State "%OC_POOL_STATE%" >nul 2>&1\r?\nif not errorlevel 1 goto :vpn_run_pool_reread'
+Check 'launcher mantem o caminho de verify para os outros exits do rotate' ($batEx -match $reVer)
+$nCmdPool = ([regex]::Matches($batEx, '-Command\s+"&\s*''?%OC_POOL_STATE%\\warp-pool\.ps1')).Count
+Check 'launcher chama warp-pool so com -File (exit 7/9/2 reais)' ($nCmdPool -eq 0) ('restam=' + [string]$nCmdPool)
+$nFilePool = ([regex]::Matches($batEx, '-File "%OC_POOL_STATE%\\warp-pool\.ps1" -Action')).Count
+Check 'launcher usa -File -Action em todas as chamadas do pool' ($nFilePool -ge 10) ([string]$nFilePool)
+Check 'OC_WPSWAP usa aspas duplas' ((-not ($batEx -match "OC_WPSWAP= -Swap -Instance '")) -and ($batEx -match 'OC_WPSWAP= -Swap -Instance "%OC_SID%"'))
+Check 'quota_blocked segue para o RESLIMIT' ($batEx -match '(?m)^if defined RESLIMIT goto :quota_blocked\r?$')
+
+# ---- 20. hibrido WARP/WireGuard por slot (v1.15) -------------------------------------------------
+Write-Host 'hibrido manual'
+foreach ($sn in @(Get-SlotNumbers)) {
+  Remove-Item -LiteralPath (SlotDir $sn) -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $poolDir ((SlotName $sn) + '.lock')) -Force -ErrorAction SilentlyContinue
+}
+$wgDirT = Join-Path $st 'wg'
+New-Item -ItemType Directory -Force -Path $wgDirT | Out-Null
+$encWgT = New-Object Text.UTF8Encoding($false)
+function Write-WgTestFile([string]$name, [string]$text) {
+  [IO.File]::WriteAllText((Join-Path $wgDirT $name), $text, $encWgT)
+}
+Write-WgTestFile 'slot02.conf' 'base-conf'
+Write-WgTestFile 'slot02.home.conf' 'home-conf'
+Write-WgTestFile 'slot02.work.conf' 'work-conf'
+Write-WgTestFile 'slot03.conf' 'single-conf'
+Write-WgTestFile 'slot020.conf' 'not-slot02'
+Write-WgTestFile 'slot02x.conf' 'not-slot02'
+$WgDir = $wgDirT
+
+$cand2 = @(Get-WgCandidates 2)
+$cand2Ok = ($cand2.Count -eq 3 -and $cand2[0] -eq 'slot02.conf' -and $cand2[1] -eq 'slot02.home.conf' -and $cand2[2] -eq 'slot02.work.conf')
+Check 'wg-candidates: base primeiro e extras ordenados' $cand2Ok ($cand2 -join ',')
+$cand3 = @(Get-WgCandidates 3)
+Check 'wg-candidates: nao devolve .conf de outro slot' ($cand3.Count -eq 1 -and $cand3[0] -eq 'slot03.conf') ($cand3 -join ',')
+Check 'wg-candidates: slot sem .conf devolve vazio' (@(Get-WgCandidates 1).Count -eq 0) ([string]@(Get-WgCandidates 1).Count)
+
+$slot4Dir = SlotDir 4
+New-Item -ItemType Directory -Force -Path $slot4Dir | Out-Null
+[IO.File]::WriteAllText((SlotJsonPath 4), '{"slot":4,"port":42004,"ip":"","health":"down"}', $encWgT)
+$sOld4 = Get-Slot 4
+Check 'slot antigo sem wgFile/wgCandidates le sem erro' ([string]$sOld4.wgFile -eq '' -and [int]$sOld4.wgCandidates -eq 0 -and $null -ne $sOld4.PSObject.Properties['wgFile'] -and $null -ne $sOld4.PSObject.Properties['wgCandidates']) ([string]$sOld4.wgFile + '/' + [string]$sOld4.wgCandidates)
+
+function Reset-WgSlot([int]$n, [string]$ip) {
+  $s = Get-Slot $n
+  $s.ip = $ip; $s.health = 'up'; $s.colo = 'GRU'; $s.warp = 'on'; $s.pid = 4242; $s.owner = $null
+  $s.identity = 'manual'; $s.wgFile = ''; $s.wgCandidates = 0; $s.burned = @()
+  Save-Slot $s
+}
+Reset-WgSlot 2 '2a09:4444:1:1::1'
+Reset-WgSlot 3 '2a09:1234:1:1::1'
+$Reason = ''; $Cause = ''; $Source = ''; $Matched = ''; $Streak = 0
+$script:wgStartLog = @()
+function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$WaitSec = 25, [switch]$AvoidBurned, [switch]$NextEndpoint, [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
+  $s = Get-Slot $n
+  $script:wgStartLog += ([string]$n + ':' + [string]$s.wgFile)
+  $ip = $PrevIp
+  if ($n -eq 3) { $ip = '2a09:1234:2:2::1' }
+  elseif ($n -eq 2 -and [string]$s.wgFile -eq 'slot02.home.conf') { $ip = '2a09:5555:2:2::1' }
+  if ($ip) { $s.ip = $ip; $s.health = 'up'; Save-Slot $s }
+  return @{ ok = $true; reason = ''; slot = $n; ip = $ip; port = [int]$s.port; trace = [pscustomobject]@{ ip = $ip; colo = 'GRU'; warp = 'on' } }
+}
+$rot2 = Rotate-Slot 2
+$s2After = Get-Slot 2
+$prof2Txt = ''
+try { $prof2Txt = [IO.File]::ReadAllText((Join-Path (SlotDir 2) 'profile.conf')) } catch { }
+Check 'slot manual com 2+ .conf cicla para o outro candidato e grava wgFile' ([bool]$rot2.ok -and [string]$s2After.wgFile -eq 'slot02.home.conf' -and [int]$s2After.wgCandidates -eq 3 -and $prof2Txt -like '*home-conf*') ('ok=' + $rot2.ok + ' wgFile=' + $s2After.wgFile + ' cand=' + $s2After.wgCandidates + ' log=' + ($script:wgStartLog -join ' '))
+
+$rot3 = Rotate-Slot 3
+$s3After = Get-Slot 3
+Check 'slot manual com um .conf mantem wgFile e wgCandidates=1' ([bool]$rot3.ok -and [string]$s3After.wgFile -eq 'slot03.conf' -and [int]$s3After.wgCandidates -eq 1) ('ok=' + $rot3.ok + ' wgFile=' + $s3After.wgFile + ' cand=' + $s3After.wgCandidates)
+
+$sDup = Get-Slot 4
+$sDup.wgFile = 'slot03.conf'; $sDup.wgCandidates = 1; $sDup.identity = 'manual'; $sDup.health = 'down'; $sDup.burned = @()
+Save-Slot $sDup
+$dup4 = Get-WgDuplicate 4
+$evPathT = Join-Path $st 'recovery-events.jsonl'
+$evBeforeT = ''
+if (Test-Path -LiteralPath $evPathT) { $evBeforeT = [IO.File]::ReadAllText($evPathT) }
+$dupRes = Start-SlotFull 4
+$evAfterT = ''
+if (Test-Path -LiteralPath $evPathT) { $evAfterT = [IO.File]::ReadAllText($evPathT) }
+$newDupEv = ($evAfterT.Length -gt $evBeforeT.Length) -and ($evAfterT.Substring($evBeforeT.Length) -like '*wg-duplicate*')
+Check 'wg conf duplicado entre slots e recusado' ($null -ne $dup4 -and [int]$dup4.other -eq 3 -and (-not $dupRes) -and $newDupEv) ('other=' + $(if ($dup4) { [string]$dup4.other } else { '-' }) + ' res=' + [string]$dupRes + ' ev=' + [string]$newDupEv)
+
+Write-PoolStatus @(Get-AllSlots)
+$pstWg = Read-Json (Join-Path $poolDir 'pool-status.json')
+$manualNow = @(Get-AllSlots | Where-Object { [string]$_.identity -eq 'manual' }).Count
+Check 'pool-status publica manualSlots' ($null -ne $pstWg -and $null -ne $pstWg.PSObject.Properties['manualSlots'] -and [int]$pstWg.manualSlots -eq $manualNow -and $manualNow -ge 2) ([string]$pstWg.manualSlots + '/' + $manualNow)
+
+$WgDir = ''
 Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 Write-Host ('passaram: ' + $script:passes + '   falharam: ' + $script:fails)

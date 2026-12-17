@@ -1,9 +1,17 @@
 ---
 description: Reproduz a falha, prova a causa raiz e corrige com diff mínimo
 mode: primary
+model: "opencode/deepseek-v4.1-flash-free#max"
 color: "#a855f7"
+steps: 24
 permissions:
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: "rea_*"
+    resource: "*"
+    effect: deny
+  - action: "openmotion_*"
     resource: "*"
     effect: deny
 ---

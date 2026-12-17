@@ -24,7 +24,20 @@ O `INSTALAR.bat` copia os agentes desta pasta para `%USERPROFILE%\.config\openco
 | Investigar binário, offsets, protocolo | `reverser` |
 | Revisar o diff, procurar regressões | `reviewer` |
 | Consultar documentação externa, API ou versão | `researcher` |
+| Avaliar arquitetura, tradeoffs e desenho antes de codar | `architect` |
+| Medir gargalos de performance e propor otimização | `optimizer` |
 | Tarefa multi-etapa fora das categorias acima | `general` *(nativo)* |
+
+## Modelos e contenção
+
+| Papel | Agentes | Modelo |
+|---|---|---|
+| Cérebro (decide, delega, sintetiza) | `orchestrator`, `ask`, `debug` | `opencode/deepseek-v4.1-flash-free#max` |
+| Trabalho pesado (rápido) | `builder`, `tester`, `reviewer`, `researcher`, `reverser`, `architect`, `optimizer`, `explore`, `general` | `opencode/deepseek-v4.1-flash-free#max` |
+
+- Cada agente tem `steps` próprio (ex.: `builder` 12, `tester` 8, `reviewer` 6, `reverser` 10, `architect`/`optimizer` 8) para não divagar em laço.
+- Subagentes negam as ferramentas MCP pesadas (`rea_*`, `openmotion_*`, `windows-mcp_*`, `browse_*`); `researcher` mantém `browse`, `reverser` mantém `rea` e `debug` mantém `browse` e `windows-mcp`. Os modos nativos `build` e `plan` mantêm todas.
+- A config global aponta `default_agent` para `orchestrator`. Trocar o modelo de um agente é editar uma linha `model:` no frontmatter dele.
 
 ## Pipeline padrão
 
@@ -58,3 +71,5 @@ Termina em **(a) fechado**: testes verdes e revisão sem achado bloqueante; ou *
 - Teste que falha não se conserta editando o teste.
 - Preservar encoding, BOM e quebra de linha; seguir o estilo do arquivo vizinho.
 - Sem refatoração de carona.
+- Se o repositório tiver `AGENTS.md`, os comandos e convenções dele valem como baseline de aceite.
+- Não montar pipeline para pergunta conceitual ou resposta curta: sai direto.

@@ -1,9 +1,23 @@
 ---
 description: Implementa, corrige, refatora e compila com escopo delimitado
 mode: subagent
+model: "opencode/deepseek-v4.1-flash-free#max"
 color: "#22c55e"
+steps: 12
 permissions:
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: "rea_*"
+    resource: "*"
+    effect: deny
+  - action: "openmotion_*"
+    resource: "*"
+    effect: deny
+  - action: "windows-mcp_*"
+    resource: "*"
+    effect: deny
+  - action: "browse_*"
     resource: "*"
     effect: deny
 ---

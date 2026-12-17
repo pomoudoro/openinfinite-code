@@ -74,6 +74,7 @@ $claimsDir = Join-Path $poolDir 'claims'
 $egressDir = Join-Path (Join-Path $State 'instances') 'egress'
 $binDir = Join-Path $State 'bin'
 $statusFile = Join-Path $poolDir 'pool-status.json'
+$quotaCalFile = Join-Path $poolDir 'quota-calendar.json'
 $poolConfigFile = Join-Path $poolDir 'pool-config.json'
 $stopFlag = Join-Path $poolDir 'stop.flag'
 $daemonLock = Join-Path $poolDir 'daemon.lock'
@@ -100,6 +101,45 @@ if (-not $PSBoundParameters.ContainsKey('DedupeTries')) { $DedupeTries = [int](C
 if (-not $PSBoundParameters.ContainsKey('HealthSec')) { $HealthSec = [int](CfgVal 'WPOOL_HEALTH_SEC' 30) }
 if (-not $PSBoundParameters.ContainsKey('LeaseMin')) { $LeaseMin = [int](CfgVal 'WPOOL_LEASE_MIN' 15) }
 if (-not $PSBoundParameters.ContainsKey('BurnedTtlHours')) { $BurnedTtlHours = [int](CfgVal 'WPOOL_BURNED_TTL_HOURS' 72) }
+# WPOOL_QUOTA_TTL_HOURS: how long an exit that only hit the free limit (quota) stays in the slot's
+# burned[]. A number is a fixed TTL in hours (default 6, clamped to 1..168); dead/used/swap keep
+# WPOOL_BURNED_TTL_HOURS (72 h). 'auto' uses the global TTL measured in pool\quota-calendar.json
+# (only with >= 8 samples; otherwise falls back to 6 h). Invalid values fall back to 6.
+$quotaTtlRaw = [string](CfgVal 'WPOOL_QUOTA_TTL_HOURS' '6')
+$QuotaTtlAuto = $false
+$QuotaTtlHours = 6
+if ($quotaTtlRaw.Trim().ToLowerInvariant() -eq 'auto') {
+  $QuotaTtlAuto = $true
+} else {
+  $nq = 0
+  if ([int]::TryParse($quotaTtlRaw.Trim(), [ref]$nq)) { $QuotaTtlHours = $nq }
+}
+if ($QuotaTtlHours -lt 1) { $QuotaTtlHours = 1 }
+if ($QuotaTtlHours -gt 168) { $QuotaTtlHours = 168 }
+# WPOOL_EXHAUST_HORIZON_MIN: with no fresh /64 available, a live quota entry whose until is
+# further away than this many minutes proves the pool is exhausted (default 45, clamped 1..1440).
+$ExhaustHorizonMin = 45
+$hzRaw = [string](CfgVal 'WPOOL_EXHAUST_HORIZON_MIN' '45')
+$hn = 0
+if ([int]::TryParse($hzRaw.Trim(), [ref]$hn)) { $ExhaustHorizonMin = $hn }
+if ($ExhaustHorizonMin -lt 1) { $ExhaustHorizonMin = 1 }
+if ($ExhaustHorizonMin -gt 1440) { $ExhaustHorizonMin = 1440 }
+# WPOOL_ROTATE_DRY_MIN / WPOOL_ROTATE_DRY_TRIES: the empirical gate that replaced the pre-rotation
+# Test-PoolExhausted. Test-RotateDry reads rotation-history.jsonl: when the last N quota/watcher
+# rotations inside the window all came back without a fresh /64 (failed, same /64 or a burned
+# family) the pool is dry and 'rotate' stops with exit 9 instead of rotating forever. 30 min / 4.
+$RotateDryMin = 30
+$rdmRaw = [string](CfgVal 'WPOOL_ROTATE_DRY_MIN' '30')
+$rdm = 0
+if ([int]::TryParse($rdmRaw.Trim(), [ref]$rdm)) { $RotateDryMin = $rdm }
+if ($RotateDryMin -lt 1) { $RotateDryMin = 1 }
+if ($RotateDryMin -gt 1440) { $RotateDryMin = 1440 }
+$RotateDryTries = 4
+$rdtRaw = [string](CfgVal 'WPOOL_ROTATE_DRY_TRIES' '4')
+$rdt = 0
+if ([int]::TryParse($rdtRaw.Trim(), [ref]$rdt)) { $RotateDryTries = $rdt }
+if ($RotateDryTries -lt 1) { $RotateDryTries = 1 }
+if ($RotateDryTries -gt 20) { $RotateDryTries = 20 }
 if (-not $PSBoundParameters.ContainsKey('WgDir')) { $WgDir = [string](CfgVal 'WPOOL_WG_DIR' '') }
 $RotateMode = [string](CfgVal 'WPOOL_ROTATE_MODE' 'reconnect')
 $VerifyProbe = [int](CfgVal 'WPOOL_VERIFY_PROBE' 0)
@@ -128,7 +168,10 @@ $DedupePrefix = EnvOrCfgInt 'WPOOL_DEDUPE_PREFIX' 64
 # mean /64 now; 128 keeps the full address for whoever wants to reproduce the old behaviour. A config
 # file written by an older launcher still says 0 and would otherwise keep the bug alive.
 if ($DedupePrefix -eq 128) { $DedupePrefix = 128 } else { $DedupePrefix = 64 }
-if (-not $PSBoundParameters.ContainsKey('Max')) { $Max = EnvOrCfgInt 'WPOOL_MAX' 8 }
+# v1.13: config.json wins over the inherited environment for the ceiling. The launcher exports its own
+# WPOOL_MAX, so env-first let a window opened before a config change raise the ceiling back (measured:
+# config 8, launcher 16, 'status' reported max=16 and 'grow' went to 16).
+if (-not $PSBoundParameters.ContainsKey('Max')) { $Max = [int](CfgVal 'WPOOL_MAX' (EnvOrCfgInt 'WPOOL_MAX' 8)) }
 if ($Max -lt 1) { $Max = 8 }
 # v1.12: the ceiling used to be a literal 16. It is a setting now (default 32): a 7950X3D with
 # 63 GB runs 24 tunnels without effort, and the real limit is how many /64 the WARP hands out
@@ -222,6 +265,8 @@ function New-Slot([int]$n) {
     rotations = 0
     lastCheck = ''
     owner = $null
+    wgFile = ''
+    wgCandidates = 0
   }
 }
 function Get-Slot([int]$n) {
@@ -230,7 +275,8 @@ function Get-Slot([int]$n) {
   $defaults = [ordered]@{
     slot = $n; port = (SlotPort $n); pid = 0; pidStart = [long]0; identity = ''; conf = '';
     ip = ''; colo = ''; warp = ''; health = 'down'; verifiedAt = ''; burned = @();
-    rotations = 0; lastCheck = ''; owner = $null; epIdx = 0; endpoint = ''
+    rotations = 0; lastCheck = ''; owner = $null; epIdx = 0; endpoint = '';
+    wgFile = ''; wgCandidates = 0
   }
   foreach ($k in $defaults.Keys) {
     if ($null -eq $o.PSObject.Properties[$k]) {
@@ -242,6 +288,8 @@ function Get-Slot([int]$n) {
   $o.pid = [int]$o.pid
   $o.pidStart = [long]$o.pidStart
   $o.rotations = [int]$o.rotations
+  $o.wgFile = [string]$o.wgFile
+  $o.wgCandidates = [int]$o.wgCandidates
   if ($null -eq $o.burned) { $o.burned = @() }
   else { $o.burned = @($o.burned | Where-Object { $null -ne $_ }) }
   return $o
@@ -629,13 +677,28 @@ function Write-PoolStatus($slots) {
   }
   $upSlots = @($arr | Where-Object { $_.health -eq 'up' -and $_.ip })
   $up = $upSlots.Count
+  $manualSlots = @($slots | Where-Object { [string]$_.identity -eq 'manual' }).Count
   # v1.12: distinct counts /64 keys, not full addresses - a reconnect that keeps the range is the
   # same quota. 'quotaSlots' is what a dispatcher may use as a worker count.
   $distinct = @($upSlots | ForEach-Object { UniqKey ([string]$_.ip) } | Where-Object { $_ } | Sort-Object -Unique).Count
+  $quotaSamples = 0
+  try {
+    $qcalS = Get-QuotaCalendar
+    $gS = Get-CalField $qcalS 'global'
+    if ($gS) { $quotaSamples = [int](Get-CalField $gS 'samples') }
+  } catch { }
+  $exOn = $false; $exAvail = 0; $exNext = ''
+  try {
+    $exS = Test-PoolExhausted
+    if ($exS) { $exOn = [bool]$exS.exhausted; $exAvail = [int]$exS.available; $exNext = [string]$exS.nextFreeAt }
+  } catch { }
   $o = [ordered]@{
     generatedAt = (Get-Date).ToString('o'); state = $State; portBase = $PortBase;
     count = $arr.Count; configured = $Count; max = $Max;
     up = $up; distinct = $distinct; quotaSlots = $distinct; dedupePrefix = $DedupePrefix; version = $ScriptVersion;
+    quotaTtlHours = [int](Get-QuotaTtlHours); quotaSamples = [int]$quotaSamples;
+    manualSlots = [int]$manualSlots;
+    exhausted = [bool]$exOn; nextFreeAt = [string]$exNext; available64 = [int]$exAvail;
     slots = $arr
   }
   Write-Json $statusFile $o
@@ -914,13 +977,77 @@ function Write-RunConf([int]$n, [switch]$NextEndpoint) {
   [IO.File]::WriteAllText($run, $norm, (New-Object Text.UTF8Encoding($false)))
   return $run
 }
+function Get-WgCandidates([int]$n) {
+  if (-not $WgDir) { return @() }
+  if (-not (Test-Path -LiteralPath $WgDir -PathType Container)) { return @() }
+  $base = (SlotName $n) + '.conf'
+  $rx = '^' + [regex]::Escape((SlotName $n)) + '(\..+)?\.conf$'
+  $baseName = ''
+  $extras = @()
+  foreach ($f in @(Get-ChildItem -LiteralPath $WgDir -File -ErrorAction SilentlyContinue)) {
+    if ($f.Name -notmatch $rx) { continue }
+    if ($f.Name -ieq $base) { $baseName = $f.Name }
+    else { $extras += $f.Name }
+  }
+  $out = @()
+  if ($baseName) { $out += $baseName }
+  foreach ($x in @($extras | Sort-Object)) { $out += $x }
+  return @($out)
+}
+function Get-SlotWgPath([int]$n) {
+  if (-not $WgDir) { return '' }
+  $s = Get-Slot $n
+  $wf = [string]$s.wgFile
+  if (-not $wf) {
+    $c = @(Get-WgCandidates $n)
+    if ($c.Count -eq 0) { return '' }
+    $wf = [string]$c[0]
+  }
+  $p = $wf
+  if (-not [IO.Path]::IsPathRooted($p)) { $p = Join-Path $WgDir $p }
+  try { return [IO.Path]::GetFullPath($p) } catch { return [string]$p }
+}
+function Get-WgDuplicate([int]$n) {
+  if (-not $WgDir) { return $null }
+  $p = Get-SlotWgPath $n
+  if (-not $p) { return $null }
+  $k = $p.ToLowerInvariant()
+  foreach ($o in @(Get-SlotNumbers | Sort-Object)) {
+    if ([int]$o -eq [int]$n) { continue }
+    $op = Get-SlotWgPath ([int]$o)
+    if (-not $op) { continue }
+    if ($op.ToLowerInvariant() -eq $k) {
+      return [pscustomobject]@{ slot = [int]$n; other = [int]$o; file = $p }
+    }
+  }
+  return $null
+}
 function Use-Manual([int]$n) {
   if (-not $WgDir) { return $false }
-  $src = Join-Path $WgDir ((SlotName $n) + '.conf')
+  $cands = @(Get-WgCandidates $n)
+  if ($cands.Count -eq 0) { return $false }
+  $s = Get-Slot $n
+  $cur = [string]$s.wgFile
+  $pick = ''
+  if ($cur) {
+    foreach ($c in $cands) { if ($c -ieq $cur) { $pick = [string]$c; break } }
+  }
+  if (-not $pick) {
+    foreach ($c in $cands) {
+      if ($c -ieq $cur) { continue }
+      $pick = [string]$c
+      break
+    }
+  }
+  if (-not $pick) { $pick = [string]$cands[0] }
+  $src = Join-Path $WgDir $pick
   if (-not (Test-Path -LiteralPath $src)) { return $false }
   $dir = SlotDir $n
   if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'profile.conf') -Force
+  $s.wgFile = $pick
+  $s.wgCandidates = [int]$cands.Count
+  Save-Slot $s
   return $true
 }
 # v1.12: a pool of 24 that boots at once registered 24 devices back to back. Cloudflare starts
@@ -1129,11 +1256,315 @@ function Get-BurnedIps($s) {
   $ips = @()
   foreach ($b in @($s.burned)) {
     if (-not $b -or -not $b.ip) { continue }
+    # v1.14: each entry carries its own until (quota = WPOOL_QUOTA_TTL_HOURS, the rest =
+    # WPOOL_BURNED_TTL_HOURS). Entries written before the reason field existed have no reason:
+    # they are read as 'dead' and keep the long until they were saved with.
     $expired = $false
     if ($b.until) { try { if ([DateTime]::Parse([string]$b.until) -lt (Get-Date)) { $expired = $true } } catch { } }
     if (-not $expired) { $ips += [string]$b.ip }
   }
   return $ips
+}
+# ---- v1.14 quota calendar ---------------------------------------------------------------------
+# Measures from rotation-history.jsonl how long the free quota took to reset after a hit:
+# hit(P) = line with beforePrefix P and livedSec in [0, quickSec); lines with a non-empty cause
+# count only for quota/watcher (lines written before cause existed count). reviveAt(P) = at -
+# livedSec of the first later line on P with livedSec >= goodSec; sample = reviveAt - hitAt when
+# positive. Pairs where P leaves twice with no afterPrefix P in between (Update-Uniqueness
+# collision) and swap lines are dropped. Only the global TTL is used (WPOOL_QUOTA_TTL_HOURS=auto);
+# per-prefix numbers are diagnostic. Measured 2026-12-16: 2066 lines, 45 samples, P10 999 s.
+function Get-CalField($obj, [string]$name) {
+  if ($null -eq $obj) { return $null }
+  if ($obj -is [System.Collections.IDictionary]) {
+    if ($obj.Contains($name)) { return $obj[$name] }
+    return $null
+  }
+  if ($obj.PSObject.Properties[$name]) { return $obj.$name }
+  return $null
+}
+function Get-HistoryLineCount {
+  $hist = Join-Path $poolDir 'rotation-history.jsonl'
+  if (-not (Test-Path -LiteralPath $hist)) { return 0 }
+  try { return @([IO.File]::ReadAllLines($hist) | Where-Object { $_ -and $_.Trim() }).Count } catch { return 0 }
+}
+function Get-SortedP10($sorted) {
+  $arr = @($sorted)
+  $n = $arr.Count
+  if ($n -le 0) { return -1.0 }
+  $idx = [int][Math]::Floor(0.10 * ($n - 1))
+  if ($idx -lt 0) { $idx = 0 }
+  if ($idx -ge $n) { $idx = $n - 1 }
+  return [double]$arr[$idx]
+}
+function Get-CalStats($samples) {
+  $arr = @($samples | Sort-Object)
+  $n = $arr.Count
+  if ($n -le 0) { return @{ samples = 0; p10Sec = -1.0; medianSec = -1.0; minSec = -1.0; maxSec = -1.0 } }
+  $med = [double]$arr[[int][Math]::Floor($n / 2)]
+  $p10 = Get-SortedP10 $arr
+  return @{ samples = $n; p10Sec = [double]$p10; medianSec = $med; minSec = [double]$arr[0]; maxSec = [double]$arr[$n - 1] }
+}
+function Update-QuotaCalendar([int]$MinGlobalSamples = 8) {
+  Ensure-Dirs
+  if ($MinGlobalSamples -lt 1) { $MinGlobalSamples = 8 }
+  $hist = Join-Path $poolDir 'rotation-history.jsonl'
+  $states = @{}
+  $globalSamples = New-Object System.Collections.ArrayList
+  $rows = @()
+  $historyLines = 0
+  if (Test-Path -LiteralPath $hist) {
+    try { $raw = @([IO.File]::ReadAllLines($hist) | Where-Object { $_ -and $_.Trim() }) } catch { $raw = @() }
+    $historyLines = $raw.Count
+    foreach ($ln in $raw) { try { $r = $ln | ConvertFrom-Json } catch { continue }; if ($r) { $rows += $r } }
+  }
+  $quick = 120
+  if ($null -ne $FamQuickSec) { $quick = [int]$FamQuickSec }
+  $good = 300
+  if ($null -ne $FamGoodSec) { $good = [int]$FamGoodSec }
+  foreach ($r in $rows) {
+    if ($r.PSObject.Properties['swap']) { continue }
+    if (-not $r.PSObject.Properties['at'] -or -not $r.at) { continue }
+    $at = $null
+    try { $at = ([DateTime]::Parse([string]$r.at)).ToUniversalTime() } catch { continue }
+    $lived = -1
+    if ($r.PSObject.Properties['livedSec'] -and $null -ne $r.livedSec) { try { $lived = [int]$r.livedSec } catch { $lived = -1 } }
+    $bp = ''
+    if ($r.PSObject.Properties['beforePrefix']) { $bp = [string]$r.beforePrefix }
+    $ap = ''
+    if ($r.PSObject.Properties['afterPrefix']) { $ap = [string]$r.afterPrefix }
+    if ($bp) {
+      if (-not $states.ContainsKey($bp)) {
+        $states[$bp] = @{ had = $false; entry = $false; pend = $null; samples = (New-Object System.Collections.ArrayList); hits = 0; lastHit = $null; lastRevive = $null }
+      }
+      $st = $states[$bp]
+      $collision = ($st.had -and -not $st.entry)
+      $cause = ''
+      if ($r.PSObject.Properties['cause'] -and $r.cause) { $cause = [string]$r.cause }
+      $isHit = ($lived -ge 0 -and $lived -lt $quick -and ($cause -eq '' -or $cause -eq 'quota' -or $cause -eq 'watcher'))
+      if ($isHit) {
+        $st.hits++
+        $st.lastHit = $at
+        $st.pend = $at
+      }
+      if ($lived -ge $good) {
+        $reviveAt = $at.AddSeconds(-$lived)
+        $st.lastRevive = $reviveAt
+        if ($null -ne $st.pend) {
+          if (-not $collision) {
+            $delta = ($reviveAt - $st.pend).TotalSeconds
+            if ($delta -gt 0) {
+              [void]$st.samples.Add([double]$delta)
+              [void]$globalSamples.Add([double]$delta)
+            }
+          }
+          $st.pend = $null
+        }
+      } elseif ($collision -and $null -ne $st.pend) {
+        $st.pend = $null
+      }
+      $st.had = $true
+      $st.entry = $false
+    }
+    if ($ap) {
+      if (-not $states.ContainsKey($ap)) {
+        $states[$ap] = @{ had = $false; entry = $false; pend = $null; samples = (New-Object System.Collections.ArrayList); hits = 0; lastHit = $null; lastRevive = $null }
+      }
+      $states[$ap].entry = $true
+    }
+  }
+  $gst = Get-CalStats $globalSamples
+  $allHits = 0
+  $prefixes = [ordered]@{}
+  foreach ($k in @($states.Keys | Sort-Object)) {
+    $st = $states[$k]
+    $allHits += [int]$st.hits
+    $ps = Get-CalStats $st.samples
+    if ([int]$ps.samples -le 0 -and [int]$st.hits -le 0 -and $null -eq $st.lastRevive) { continue }
+    $censored = [Math]::Max(0, [int]$st.hits - [int]$ps.samples)
+    $prefixes[$k] = [ordered]@{
+      samples = [int]$ps.samples; hits = [int]$st.hits; censored = [int]$censored;
+      p10Sec = $(if ([int]$ps.samples -gt 0) { [double]$ps.p10Sec } else { -1 });
+      medianSec = $(if ([int]$ps.samples -gt 0) { [double]$ps.medianSec } else { -1 });
+      minSec = $(if ([int]$ps.samples -gt 0) { [double]$ps.minSec } else { -1 });
+      maxSec = $(if ([int]$ps.samples -gt 0) { [double]$ps.maxSec } else { -1 });
+      lastHitAt = $(if ($st.lastHit) { $st.lastHit.ToString('o') } else { '' });
+      lastReviveAt = $(if ($st.lastRevive) { $st.lastRevive.ToString('o') } else { '' })
+    }
+  }
+  $globalTtl = -1
+  if ([int]$gst.samples -ge $MinGlobalSamples -and [double]$gst.medianSec -ge 0) {
+    # v1.14: the pool does not probe the quota before handing the IP to the window, so a /64
+    # still limited reaches the chat; the learned TTL follows the median reset, not the P10.
+    $globalTtl = [int][Math]::Round([double]$gst.medianSec / 3600.0)
+    if ($globalTtl -lt 1) { $globalTtl = 1 }
+    $cap = [int]$BurnedTtlHours
+    if ($cap -le 0) { $cap = 24 }
+    if ($globalTtl -gt $cap) { $globalTtl = $cap }
+  }
+  $globalCensored = [Math]::Max(0, $allHits - [int]$gst.samples)
+  $cal = [ordered]@{
+    version = 1
+    generatedAt = (Get-Date).ToString('o')
+    historyLines = [int]$historyLines
+    quickSec = [int]$quick
+    goodSec = [int]$good
+    global = [ordered]@{
+      samples = [int]$gst.samples; hits = [int]$allHits; censored = [int]$globalCensored;
+      p10Sec = $(if ([int]$gst.samples -gt 0) { [double]$gst.p10Sec } else { -1 });
+      medianSec = $(if ([int]$gst.samples -gt 0) { [double]$gst.medianSec } else { -1 });
+      minSec = $(if ([int]$gst.samples -gt 0) { [double]$gst.minSec } else { -1 });
+      maxSec = $(if ([int]$gst.samples -gt 0) { [double]$gst.maxSec } else { -1 });
+      ttlHours = [int]$globalTtl
+    }
+    prefixes = $prefixes
+  }
+  Write-Json $quotaCalFile $cal
+  $script:quotaCal = $cal
+  return $cal
+}
+function Get-QuotaCalendar([switch]$Refresh) {
+  $lines = Get-HistoryLineCount
+  if (-not $Refresh) {
+    if (-not (Test-Path -LiteralPath $quotaCalFile)) { return (Update-QuotaCalendar 8) }
+    if ($null -ne $script:quotaCal -and [Math]::Abs($lines - [int]$script:quotaCal.historyLines) -lt 50) { return $script:quotaCal }
+    $stored = Read-Json $quotaCalFile
+    if ($stored -and $stored.PSObject.Properties['historyLines'] -and [Math]::Abs($lines - [int]$stored.historyLines) -lt 50) {
+      $script:quotaCal = $stored
+      return $stored
+    }
+  }
+  return (Update-QuotaCalendar 8)
+}
+function Get-QuotaTtlHours {
+  if (-not $QuotaTtlAuto) { return [int]$QuotaTtlHours }
+  $cap = [int]$BurnedTtlHours
+  if ($cap -le 0) { $cap = 24 }
+  try {
+    $cal = Get-QuotaCalendar
+    $g = Get-CalField $cal 'global'
+    if ($g -and [int](Get-CalField $g 'samples') -ge 8 -and [int](Get-CalField $g 'ttlHours') -ge 1) {
+      $h = [int](Get-CalField $g 'ttlHours')
+      if ($h -lt 1) { $h = 1 }
+      if ($h -gt $cap) { $h = $cap }
+      if ($h -gt 168) { $h = 168 }
+      return $h
+    }
+  } catch { }
+  return [int]$QuotaTtlHours
+}
+# ---- v1.15 pool exhaustion -------------------------------------------------------------------
+# available = distinct up /64s that are not in any slot's live burned[] (same IP or same /64) and
+# not in a burned family. nextFreeAt = earliest live quota until across every slot's burned[].
+# exhausted = no available /64 and there is no live quota entry, or its reset is further than
+# WPOOL_EXHAUST_HORIZON_MIN minutes from now. why: 'all-burned', 'next-too-far' or ''.
+function Test-PoolExhausted {
+  $slots = @(Get-AllSlots)
+  $now = (Get-Date).ToUniversalTime()
+  $burnedIps = @()
+  foreach ($s in $slots) {
+    foreach ($bip in @(Get-BurnedIps $s)) { if ($bip) { $burnedIps += [string]$bip } }
+  }
+  $available = 0
+  $seen = @{}
+  foreach ($s in $slots) {
+    $ip = [string]$s.ip
+    if ([string]$s.health -ne 'up' -or -not $ip) { continue }
+    $pref = Get-Prefix64 $ip
+    if (-not $pref) { $pref = $ip }
+    if ($seen.ContainsKey($pref)) { continue }
+    $seen[$pref] = $true
+    $burned = $false
+    foreach ($bip in $burnedIps) {
+      if ($bip -eq $ip -or (Test-SamePrefix64 $ip $bip)) { $burned = $true; break }
+    }
+    if ($burned) { continue }
+    if (Test-FamilyBad $ip) { continue }
+    $available++
+  }
+  $nextDt = $null
+  foreach ($s in $slots) {
+    foreach ($b in @($s.burned)) {
+      if (-not $b) { continue }
+      $bip = [string](Get-CalField $b 'ip')
+      if (-not $bip) { continue }
+      if ([string](Get-CalField $b 'reason') -ne 'quota') { continue }
+      $bu = [string](Get-CalField $b 'until')
+      if (-not $bu) { continue }
+      $ud = $null
+      try { $ud = ([DateTime]::Parse($bu)).ToUniversalTime() } catch { continue }
+      if ($ud -le $now) { continue }
+      if ($null -eq $nextDt -or $ud -lt $nextDt) { $nextDt = $ud }
+    }
+  }
+  $nextFreeAt = ''
+  if ($null -ne $nextDt) { $nextFreeAt = $nextDt.ToString('o') }
+  $exhausted = $false
+  $why = ''
+  if ($available -eq 0) {
+    if ($null -eq $nextDt) {
+      $exhausted = $true
+      $why = 'all-burned'
+    } elseif ($nextDt -gt $now.AddMinutes($ExhaustHorizonMin)) {
+      $exhausted = $true
+      $why = 'next-too-far'
+    }
+  }
+  return @{ exhausted = [bool]$exhausted; available = [int]$available; nextFreeAt = [string]$nextFreeAt; why = [string]$why }
+}
+# ---- v1.15 empirical rotation gate -------------------------------------------------------------
+# Test-PoolExhausted counts every /64 already used (TTL 72 h) as burned, so on a pool that rotated
+# for a while it says exhausted on every call; a pre-rotation gate built on it stopped the rotation
+# forever. This one asks what the last rotations actually got: when the last MinTries quota/watcher
+# entries inside WindowMin minutes all came back without a fresh /64 (failed, same /64 or a burned
+# family), the pool has nowhere new to go. One fresh /64 in that set clears it, so a rotation is
+# always tried once more before the pool calls itself dry.
+function Test-RotateDry {
+  param([int]$WindowMin = 0, [int]$MinTries = 0)
+  $w = $WindowMin
+  if ($w -le 0) { $w = [int]$RotateDryMin }
+  $mt = $MinTries
+  if ($mt -le 0) { $mt = [int]$RotateDryTries }
+  $hist = Join-Path $poolDir 'rotation-history.jsonl'
+  $lines = @()
+  try {
+    if (Test-Path -LiteralPath $hist) { $lines = @([IO.File]::ReadAllLines($hist)) }
+  } catch { $lines = @() }
+  $now = (Get-Date).ToUniversalTime()
+  $from = $now.AddMinutes(-1 * $w)
+  $kept = @()
+  foreach ($ln in @($lines | Select-Object -Last 200)) {
+    if (-not $ln -or -not $ln.Trim()) { continue }
+    $e = $null
+    try { $e = $ln | ConvertFrom-Json } catch { $e = $null }
+    if (-not $e) { continue }
+    $rs = ''
+    if ($e.PSObject.Properties['reason']) { $rs = [string]$e.reason }
+    if ($rs -ine 'quota' -and $rs -ine 'watcher') { continue }
+    $atRaw = ''
+    if ($e.PSObject.Properties['at']) { $atRaw = [string]$e.at }
+    if (-not $atRaw) { continue }
+    $dt = $null
+    try { $dt = ([DateTime]::Parse($atRaw)).ToUniversalTime() } catch { $dt = $null }
+    if ($null -eq $dt -or $dt -lt $from -or $dt -gt $now) { continue }
+    $kept += ,$e
+  }
+  $fresh = 0
+  $lastN = @()
+  if ($kept.Count -gt 0) { $lastN = @($kept | Select-Object -Last $mt) }
+  foreach ($e in $lastN) {
+    $okv = $false
+    if ($e.PSObject.Properties['ok']) { $okv = [bool]$e.ok }
+    $after = ''
+    if ($e.PSObject.Properties['after']) { $after = [string]$e.after }
+    $before = ''
+    if ($e.PSObject.Properties['before']) { $before = [string]$e.before }
+    if (-not $okv -or -not $after) { continue }
+    if ($before -and (Test-SamePrefix64 $after $before)) { continue }
+    if (Test-FamilyBad $after) { continue }
+    $fresh++
+  }
+  $dry = [bool]($kept.Count -ge $mt -and $fresh -eq 0)
+  return @{ dry = [bool]$dry; tries = [int]$kept.Count; fresh = [int]$fresh; windowMin = [int]$w }
 }
 # $avoid = IPs that do not count as a new exit (the previous IP plus the slot's live burned[]).
 function Wait-SlotHealthy([int]$n, [int]$seconds, [string[]]$avoid = @(), [switch]$AvoidBadFamily, [string[]]$AvoidFamilies = @()) {
@@ -1202,20 +1633,50 @@ function Start-Slot([int]$n, [switch]$NewIdentity, [string]$PrevIp = '', [int]$W
   Write-Event 'slot-up' @{ slot = $n; port = [int]$s.port; ip = $s.ip; colo = $s.colo; identity = $identity }
   return @{ ok = $true; reason = ''; slot = $n; ip = $s.ip; port = [int]$s.port; trace = $m.trace }
 }
-function Add-Burned($s, [string]$ip) {
+function Add-Burned($s, [string]$ip, [string]$reason = 'dead') {
   if (-not $ip) { return }
+  if (@('quota', 'dead', 'used', 'swap') -notcontains $reason) { $reason = 'dead' }
   $hours = $BurnedTtlHours
   if ($hours -le 0) { $hours = 24 }
-  $until = (Get-Date).AddHours($hours).ToString('o')
+  # v1.14: a quota hit is a time limit that resets, so it gets its own short TTL
+  # (WPOOL_QUOTA_TTL_HOURS, default 6 h); dead/used/swap keep WPOOL_BURNED_TTL_HOURS (72 h).
+  if ($reason -eq 'quota') {
+    $hours = Get-QuotaTtlHours
+    if ($hours -lt 1) { $hours = 1 }
+    if ($hours -gt 168) { $hours = 168 }
+    if ([int]$BurnedTtlHours -gt 0 -and $hours -gt [int]$BurnedTtlHours) { $hours = [int]$BurnedTtlHours }
+  }
+  $nowB = Get-Date
+  $untilDt = $nowB.AddHours($hours)
+  $until = $untilDt.ToString('o')
   $arr = @()
   foreach ($b in @($s.burned)) {
     if (-not $b -or -not $b.ip) { continue }
     $expired = $false
-    if ($b.until) { try { if ([DateTime]::Parse([string]$b.until) -lt (Get-Date)) { $expired = $true } } catch { } }
+    if ($b.until) { try { if ([DateTime]::Parse([string]$b.until) -lt $nowB) { $expired = $true } } catch { } }
     if (-not $expired) { $arr += $b }
   }
-  if (@($arr | Where-Object { $_.ip -eq $ip }).Count -eq 0) {
-    $arr += [ordered]@{ ip = $ip; at = (Get-Date).ToString('o'); until = $until }
+  # v1.14: an existing entry is kept unless the new until is earlier (a quota hit shortens the
+  # TTL); a later until never extends what was already recorded.
+  $found = $false
+  for ($i = 0; $i -lt $arr.Count; $i++) {
+    if ([string]$arr[$i].ip -ne $ip) { continue }
+    $found = $true
+    $oldUntil = $null
+    try { if ($arr[$i].until) { $oldUntil = [DateTime]::Parse([string]$arr[$i].until) } } catch { }
+    if ($null -eq $oldUntil -or $untilDt -lt $oldUntil) {
+      if ($arr[$i] -is [System.Collections.IDictionary]) {
+        $arr[$i]['until'] = $until
+        $arr[$i]['reason'] = $reason
+      } else {
+        if ($arr[$i].PSObject.Properties['until']) { $arr[$i].until = $until } else { $arr[$i] | Add-Member -NotePropertyName until -NotePropertyValue $until }
+        if ($arr[$i].PSObject.Properties['reason']) { $arr[$i].reason = $reason } else { $arr[$i] | Add-Member -NotePropertyName reason -NotePropertyValue $reason }
+      }
+    }
+    break
+  }
+  if (-not $found) {
+    $arr += [ordered]@{ ip = $ip; at = $nowB.ToString('o'); until = $until; reason = $reason }
   }
   $s.burned = $arr
 }
@@ -1223,7 +1684,7 @@ function Add-Burned($s, [string]$ip) {
 # (release, reap). The next window then gets a fresh exit: claim puts that slot last, the boot
 # check below does not count it as fresh, and the daemon rotates it in the background.
 function Add-UsedExit($s) {
-  if ($s -and $s.ip) { Add-Burned $s ([string]$s.ip) }
+  if ($s -and $s.ip) { Add-Burned $s ([string]$s.ip) 'used' }
 }
 # v1.10: a slot a window just claimed is "fresh" when its exit answers, is not in a burned family
 # and is not in its own burned[] (no window used it since its last rotation). Measured 02/12: every
@@ -1251,7 +1712,7 @@ function Test-SlotFresh([int]$n) {
   if ($burnedKeys -contains $myKey) { return $false }
   return $true
 }
-function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @()) {
+function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [int]$WaitSec = 20, [string[]]$AvoidFamilies = @(), [string]$BurnReason = 'dead') {
   $s = Get-Slot $n
   $oldIp = [string]$s.ip
   # How long the old exit served, measured before the rotation itself takes any time.
@@ -1262,7 +1723,7 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
     if ($lived -lt $FamQuickSec) { Add-FamilyOutcome $oldIp 'quick' }
     elseif ($lived -ge $FamGoodSec) { Add-FamilyOutcome $oldIp 'good' }
   }
-  if ($oldIp) { Add-Burned $s $oldIp; Save-Slot $s }
+  if ($oldIp) { Add-Burned $s $oldIp $BurnReason; Save-Slot $s }
   $manual = Use-Manual $n
   $success = $false
   $lastIp = $oldIp
@@ -1304,6 +1765,54 @@ function Rotate-Slot([int]$n, [switch]$ForceIdentity, [int]$MaxIdentity = 2, [in
       $lastIp = [string]$r.ip
       $success = $true
       break
+    }
+  }
+  if (-not $success -and $manual) {
+    $mcands = @(Get-WgCandidates $n)
+    $ms = Get-Slot $n
+    $curWg = [string]$ms.wgFile
+    if ($mcands.Count -gt 1) {
+      $tried = 0
+      foreach ($cand in $mcands) {
+        if ([string]$cand -ieq $curWg) { continue }
+        $tried++
+        $src = Join-Path $WgDir ([string]$cand)
+        $dir = SlotDir $n
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'profile.conf') -Force
+        $ms = Get-Slot $n
+        $ms.wgFile = [string]$cand
+        $ms.wgCandidates = [int]$mcands.Count
+        Save-Slot $ms
+        $r = Start-Slot $n -PrevIp $oldIp -WaitSec 20 -AvoidBurned -AvoidBadFamily -NextEndpoint -AvoidFamilies $AvoidFamilies
+        if (-not $r.ok) { continue }
+        if (Test-SamePrefix64 ([string]$r.ip) $oldIp) {
+          $same64++
+          Write-Event 'same64-refused' @{ slot = $n; ip = [string]$r.ip; prefix = $oldPrefix; candidate = [string]$cand }
+          continue
+        }
+        $lastIp = [string]$r.ip
+        $success = $true
+        $ms = Get-Slot $n
+        $ms.wgFile = [string]$cand
+        $ms.wgCandidates = [int]$mcands.Count
+        Save-Slot $ms
+        break
+      }
+      if (-not $success -and $tried -gt 0) {
+        $ms = Get-Slot $n
+        $ms.wgFile = $curWg
+        $ms.wgCandidates = [int]$mcands.Count
+        Save-Slot $ms
+        if ($curWg) {
+          $oldSrc = Join-Path $WgDir $curWg
+          if (Test-Path -LiteralPath $oldSrc) {
+            $dir = SlotDir $n
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            Copy-Item -LiteralPath $oldSrc -Destination (Join-Path $dir 'profile.conf') -Force
+          }
+        }
+      }
     }
   }
   if (-not $success) {
@@ -1376,6 +1885,14 @@ function Start-SlotFull([int]$n) {
   $lk = Lock-Slot $n 90000
   if (-not $lk) { Write-Host ('slot ' + $n + ' is locked by another pool action; skipped'); return $false }
   try {
+    if ($WgDir) {
+      $dup = Get-WgDuplicate $n
+      if ($dup) {
+        Write-Event 'wg-duplicate' @{ slot = [int]$dup.slot; other = [int]$dup.other; file = [string]$dup.file }
+        Write-Host ('duplicate wireguard conf between slots ' + [int]$dup.other + ' and ' + [int]$dup.slot + ': ' + [string]$dup.file)
+        return $false
+      }
+    }
     $s = Get-Slot $n
     $expected = SlotPort $n
     if ([int]$s.port -eq $expected -and (Test-SlotProcess $s)) {
@@ -1432,6 +1949,16 @@ function Invoke-UpLocked {
   # v1.12: WPOOL_MAX is the ceiling for 'up' too, not only for 'grow'.
   if ($Count -gt $Max) { $Count = $Max }
   if ($Count -lt 1) { $Count = 1 }
+  if ($WgDir) {
+    foreach ($n in 1..$Count) {
+      $dup = Get-WgDuplicate $n
+      if ($dup) {
+        Write-Event 'wg-duplicate' @{ slot = [int]$dup.slot; other = [int]$dup.other; file = [string]$dup.file }
+        Write-Host ('duplicate wireguard conf between slots ' + [int]$dup.other + ' and ' + [int]$dup.slot + ': ' + [string]$dup.file)
+        return 3
+      }
+    }
+  }
   # Persist the effective base/count so every later action without explicit parameters reuses it.
   Write-Json $poolConfigFile ([ordered]@{ portBase = [int]$PortBase; count = [int]$Count; writtenAt = (Get-Date).ToString('o') })
   if (Test-Path -LiteralPath $stopFlag) { Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue }
@@ -1706,7 +2233,9 @@ function Invoke-SwapToSpare([int]$from) {
       if ($s.PSObject.Properties['ipSince']) { $s.ipSince = $now } else { $s | Add-Member -NotePropertyName ipSince -NotePropertyValue $now }
       Save-Slot $s
       $src = Get-Slot $from
-      if ($oldIp) { Add-Burned $src $oldIp }
+      # v1.14: a swap caused by quota burns the old exit as quota (short TTL); any other cause is dead.
+      $burnReason = $(if (@('quota', 'watcher') -contains $Reason.ToLowerInvariant()) { 'quota' } else { 'dead' })
+      if ($oldIp) { Add-Burned $src $oldIp $burnReason }
       $src.owner = $null
       Save-Slot $src
       $claim2 = [ordered]@{
@@ -1738,6 +2267,10 @@ function Invoke-Rotate {
   if (-not (Test-Path -LiteralPath (SlotJsonPath $Slot))) { Write-Host ('slot ' + $Slot + ' not found'); return 3 }
   $swapped = 0
   $boot = ($Reason -ieq 'boot')
+  # v1.15: the old pre-rotation gate (Test-PoolExhausted) fired forever on a pool that had used
+  # its /64s once, so the rotation was never tried again. The gate is now empirical: Test-RotateDry
+  # reads what the last quota/watcher rotations actually got. boot/swap/reaper pass untouched.
+  $gate = ($Reason -ieq 'quota' -or $Reason -ieq 'watcher')
   $lk0 = Lock-Slot $Slot 10000
   if ($lk0) {
     try {
@@ -1756,6 +2289,17 @@ function Invoke-Rotate {
     Show-Table $slots
     return 0
   }
+  if ($gate) {
+    $dryR = $null
+    try { $dryR = Test-RotateDry } catch { $dryR = $null }
+    if ($dryR -and [bool]$dryR.dry) {
+      $exR = $null
+      try { $exR = Test-PoolExhausted } catch { $exR = $null }
+      Write-Event 'pool-exhausted' @{ slot = $Slot; available = $(if ($exR) { [int]$exR.available } else { 0 }); nextFreeAt = $(if ($exR) { [string]$exR.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR.tries; fresh = [int]$dryR.fresh; windowMin = [int]$dryR.windowMin }
+      Write-Host ('pool dry: the last ' + [int]$dryR.tries + ' quota/watcher rotation(s) in ' + [int]$dryR.windowMin + ' min found no fresh /64; rotation stopped')
+      return 9
+    }
+  }
   # Same slot lock as claim/release: concurrent rotators (launcher + dispatcher) would
   # otherwise spawn two wireproxies on one port. Never hold it past this call.
   $lock = Lock-Slot $Slot 10000
@@ -1769,8 +2313,23 @@ function Invoke-Rotate {
     }
     $before = [string]$s.ip
     $forceId = $Force -or ($RotateMode -eq 'identity')
-    $r = Rotate-Slot $Slot -ForceIdentity:$forceId -MaxIdentity 2 -WaitSec 20
+    $burnReason = $(if (@('quota', 'watcher') -contains $Reason.ToLowerInvariant()) { 'quota' } else { 'dead' })
+    $r = Rotate-Slot $Slot -ForceIdentity:$forceId -MaxIdentity 2 -WaitSec 20 -BurnReason $burnReason
     $after = [string](Get-Slot $Slot).ip
+    # v1.15: the rotation was really tried. If it left no fresh /64 (failed, same /64 or a burned
+    # family) and the recent history is dry too, stop honestly with exit 9: the launcher preserves
+    # the session instead of resuming on the same quota bucket and rotating in a loop.
+    if ($gate -and (-not $r.ok -or -not $after -or (Test-SamePrefix64 $after $before) -or (Test-FamilyBad $after))) {
+      $dryR2 = $null
+      try { $dryR2 = Test-RotateDry } catch { $dryR2 = $null }
+      if ($dryR2 -and [bool]$dryR2.dry) {
+        $exR2 = $null
+        try { $exR2 = Test-PoolExhausted } catch { $exR2 = $null }
+        Write-Event 'pool-exhausted' @{ slot = $Slot; available = $(if ($exR2) { [int]$exR2.available } else { 0 }); nextFreeAt = $(if ($exR2) { [string]$exR2.nextFreeAt } else { '' }); horizonMin = [int]$ExhaustHorizonMin; why = 'rotate-dry'; tries = [int]$dryR2.tries; fresh = [int]$dryR2.fresh; windowMin = [int]$dryR2.windowMin }
+        Write-Host ('pool dry: slot ' + $Slot + ' rotation gave ' + $after + ' (no fresh /64); ' + [int]$dryR2.tries + ' quota/watcher rotation(s) in ' + [int]$dryR2.windowMin + ' min were dry; rotation stopped')
+        return 9
+      }
+    }
     # v1.10: at boot a rotation that ends on a burned family (or none at all) still has a way out:
     # a free spare that came up good meanwhile. The window has not started OpenCode yet, so even a
     # terminal window can change port. Measured 02/12: window 3 started on 243c::39c this way.
@@ -2033,6 +2592,8 @@ function Invoke-Daemon {
     $lock.Write($bytes, 0, $bytes.Length)
     $lock.Flush()
     Write-Event 'daemon-start' @{ pid = $PID; healthSec = $HealthSec; version = $ScriptVersion }
+    # v1.14: build the quota calendar at startup and refresh it every +50 history lines below.
+    try { Get-QuotaCalendar -Refresh | Out-Null } catch { Write-Event 'quota-calendar-error' @{ error = $_.Exception.Message } }
     # v1.9: INICIAR.bat copies a new warp-pool.ps1 over this one; a daemon started earlier kept the old
     # code until a reboot (27/11: the 1.3 daemon never replaced the burned slots). It now notices and
     # starts the new one after releasing its lock.
@@ -2133,6 +2694,12 @@ function Invoke-Daemon {
       Update-Uniqueness $slots
       $slots = @(Get-AllSlots)
       Write-PoolStatus $slots
+      try {
+        $linesNow = Get-HistoryLineCount
+        $calLines = 0
+        if ($script:quotaCal) { $calLines = [int]$script:quotaCal.historyLines }
+        if ($linesNow -ge ($calLines + 50)) { Get-QuotaCalendar -Refresh | Out-Null }
+      } catch { Write-Event 'quota-calendar-error' @{ error = $_.Exception.Message } }
       # v1.12: the page rebuilds 72 h of history (67 KB). Rewriting it every 30 s for an unchanged
       # pool is waste; it is rebuilt when a slot changes state or when the file is 10 min old.
       $sig = (@($slots | Sort-Object slot | ForEach-Object { [string]$_.slot + ':' + [string]$_.health + ':' + [string]$_.ip }) -join '|')
@@ -2321,9 +2888,17 @@ function Invoke-Stats {
   $now0 = @(Get-AllSlots | Sort-Object slot | ForEach-Object {
     $ip = [string]$_.ip
     $own = '-'; if ($_.owner -and $_.owner.instance) { $own = [string]$_.owner.instance }
+    $id = [string]$_.identity
+    $wgF = '-'
+    $wgN = '-'
+    if ($id -eq 'manual') {
+      if ([string]$_.wgFile) { $wgF = [string]$_.wgFile }
+      $wgN = [string][int]$_.wgCandidates
+    }
     [pscustomobject]@{
       Slot = [int]$_.slot; Port = [int]$_.port; IP = $(if ($ip) { $ip } else { '-' }); Family = (Get-Family $ip)
       Score = $(if ($ip) { Get-FamilyScore $ip $fams0 } else { '' }); Burned = [bool]($ip -and (Test-FamilyBad $ip)); Health = [string]$_.health; Owner = $own
+      WgFile = $wgF; WgCandidates = $wgN
     }
   })
   if ($now0.Count) {
@@ -2331,13 +2906,43 @@ function Invoke-Stats {
     $now0 | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
   }
   $quick = 180
+  $calSt = $null
+  try { $calSt = Get-QuotaCalendar } catch { }
   $byPrefix = @($rows | Where-Object { $_.beforePrefix } | Group-Object beforePrefix | ForEach-Object {
     $lived = @($_.Group | Where-Object { [int]$_.livedSec -ge 0 } | ForEach-Object { [int]$_.livedSec } | Sort-Object)
     $med = -1; if ($lived.Count) { $med = $lived[[int][Math]::Floor($lived.Count / 2)] }
-    [pscustomobject]@{ Prefix = $_.Name; Rotations = $_.Count; QuickRepeats = @($lived | Where-Object { $_ -lt $quick }).Count; MedianLivedSec = $med }
+    $revCount = @($_.Group | Where-Object { [int]$_.livedSec -ge 300 }).Count
+    $qtl = '-'
+    try {
+      $prefs = Get-CalField $calSt 'prefixes'
+      $pe = Get-CalField $prefs $_.Name
+      if ($pe -and [int](Get-CalField $pe 'samples') -gt 0 -and [double](Get-CalField $pe 'p10Sec') -ge 0) {
+        $qh = [int][Math]::Round([double](Get-CalField $pe 'p10Sec') / 3600.0)
+        if ($qh -lt 1) { $qh = 1 }
+        if ($qh -gt 168) { $qh = 168 }
+        if ([int]$BurnedTtlHours -gt 0 -and $qh -gt [int]$BurnedTtlHours) { $qh = [int]$BurnedTtlHours }
+        $qtl = [string]$qh + 'h'
+      }
+    } catch { }
+    [pscustomobject]@{ Prefix = $_.Name; Rotations = $_.Count; QuickRepeats = @($lived | Where-Object { $_ -lt $quick }).Count; MedianLivedSec = $med; Revives = $revCount; QuotaTTL = $qtl }
   } | Sort-Object Rotations -Descending)
   Write-Host ('rotations recorded: ' + $rows.Count + '   distinct /64 left: ' + $byPrefix.Count)
   $byPrefix | Select-Object -First 15 | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+  $gSt = Get-CalField $calSt 'global'
+  if ($gSt) {
+    $gsN = [int](Get-CalField $gSt 'samples')
+    $gp10 = [double](Get-CalField $gSt 'p10Sec')
+    $gmed = [double](Get-CalField $gSt 'medianSec')
+    $gp10h = '-'; if ($gsN -gt 0 -and $gp10 -ge 0) { $gp10h = [string]([Math]::Round($gp10 / 3600.0, 1)) }
+    $gmedh = '-'; if ($gsN -gt 0 -and $gmed -ge 0) { $gmedh = [string]([Math]::Round($gmed / 3600.0, 1)) }
+    Write-Host ('quota calendar (global): samples=' + $gsN + ' p10=' + $gp10h + 'h median=' + $gmedh + 'h ttl=' + [int](Get-QuotaTtlHours) + 'h' + $(if ($QuotaTtlAuto) { ' (auto)' } else { ' (fixed)' }))
+  }
+  $exSt = $null
+  try { $exSt = Test-PoolExhausted } catch { }
+  if ($exSt) {
+    $exNf = '-'; if ([string]$exSt.nextFreeAt) { $exNf = [string]$exSt.nextFreeAt }
+    Write-Host ('pool exhaustion: exhausted=' + [string]([bool]$exSt.exhausted) + ' free /64=' + [int]$exSt.available + ' nextFreeAt=' + $exNf + ' horizonMin=' + [int]$ExhaustHorizonMin)
+  }
   $quickTotal = @($rows | Where-Object { [int]$_.livedSec -ge 0 -and [int]$_.livedSec -lt $quick }).Count
   $sharedQuick = @($byPrefix | Where-Object { $_.QuickRepeats -ge 2 }).Count
   Write-Host ('exits left within ' + $quick + ' s: ' + $quickTotal + '   /64 with 2+ quick repeats: ' + $sharedQuick)
@@ -2458,6 +3063,23 @@ function Invoke-Diagnose {
       Write-Host ('VERDICT: inconclusive - ' + $fresh.Count + ' fresh exit(s) and ' + $reused.Count + ' reused, need 20 of each.')
       Write-Host '  Rotate a few times through the launcher and run diagnose again.'
     }
+  }
+  $calD = $null
+  try { $calD = Get-QuotaCalendar } catch { }
+  $gD = Get-CalField $calD 'global'
+  if ($gD -and [int](Get-CalField $gD 'samples') -ge 8) {
+    $p10D = [double](Get-CalField $gD 'p10Sec')
+    $medD = [double](Get-CalField $gD 'medianSec')
+    Write-Host ''
+    Write-Host ('VERDICT (clock): the quota resets on a clock. ' + [int](Get-CalField $gD 'samples') + ' hit->revive samples: p10 ' + [Math]::Round($p10D / 3600.0, 1) + ' h, median ' + [Math]::Round($medD / 3600.0, 1) + ' h.')
+    Write-Host ('  Global quota TTL: ' + [int](Get-QuotaTtlHours) + ' h ' + $(if ($QuotaTtlAuto) { '(active: WPOOL_QUOTA_TTL_HOURS=auto)' } else { '(inactive: WPOOL_QUOTA_TTL_HOURS is fixed at ' + [int]$QuotaTtlHours + ' h)' }) + '.')
+  }
+  $exD = $null
+  try { $exD = Test-PoolExhausted } catch { }
+  if ($exD) {
+    $exDnf = 'none'; if ([string]$exD.nextFreeAt) { $exDnf = [string]$exD.nextFreeAt }
+    Write-Host ''
+    Write-Host ('VERDICT (exhaustion): exhausted=' + $(if ([bool]$exD.exhausted) { 'yes' } else { 'no' }) + '; free /64: ' + [int]$exD.available + '; nextFreeAt: ' + $exDnf + '; horizon: ' + [int]$ExhaustHorizonMin + ' min.')
   }
   return 0
 }

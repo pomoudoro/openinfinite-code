@@ -970,7 +970,7 @@ call :numcfg TOR_BOOTSTRAP_WAIT 120
 REM v3.1 (N41): capped below the point where LOG_MAXB (KB*1024) overflows.
 call :numcfg LOG_MAX_KB 1024 2097151
 REM v2.62: WARP egress pool. WPOOL_VERIFY_PROBE may be 0 (off).
-call :numcfg WPOOL_COUNT 4 16
+call :numcfg WPOOL_COUNT 4 32
 call :numcfg WPOOL_PORT_BASE 42000 65535
 call :numcfg WPOOL_DEDUPE_TRIES 3
 call :numcfg WPOOL_HEALTH_SEC 30 600
@@ -979,7 +979,7 @@ call :numcfg WPOOL_BURNED_TTL_HOURS 72
 call :numcfg0 WPOOL_VERIFY_PROBE 0
 call :numcfg0 WPOOL_ALLOW_WARP_TUNNEL 1 1
 call :numcfg0 RESUME_HIDDEN 1 1
-call :numcfg WPOOL_MAX 8 16
+call :numcfg WPOOL_MAX 8 32
 REM v2.65: 0 and 64 both count as valid; 64 is the default set above, so a saved 0 is the only way out.
 call :numcfg0 WPOOL_DEDUPE_PREFIX 64 64
 
@@ -3409,6 +3409,20 @@ echo       Trocar o IP nao remove a cota da conta. A sessao ficou preservada.
 if not defined OPT_AUTO call :resume_tail
 if defined OPT_AUTO goto :quit
 goto :menu_loop
+REM v1.15: exit 9 of the pool rotate: the last limit rotations found no fresh /64 (empirical gate).
+REM The pool is not locked; it simply has nowhere new to go right now. Preserve the session.
+:pool_exhausted
+set "WHY=quota"
+if not exist "%STATE_DIR%\pending_resume.txt" call :ar_mark
+call :log "egress pool dry: no fresh /64 in the last limit rotations; rotation suppressed; pending session preserved" recovery
+echo.
+echo   [!] Pool sem saida nova (/64) agora.
+echo       As ultimas rotacoes voltaram para familias queimadas ou o mesmo /64.
+echo       A sessao ficou preservada. Espere alguns minutos e rode INICIAR-POOL.bat de novo.
+echo       Detalhes: POOL.bat diagnose.
+if not defined OPT_AUTO call :resume_tail
+if defined OPT_AUTO goto :quit
+goto :menu_loop
 REM Model/auth/context errors cannot be repaired by changing the exit IP.
 :resume_manual
 set "WHY=quota"
@@ -3735,14 +3749,15 @@ set "OC_POOL_RETRY=0"
 :vpn_run_pool_claim
 set "OC_POOL_BOOT="
 if not exist "%OC_POOL_STATE%\pool\claims\%OC_SID%.json" set "OC_POOL_BOOT=1"
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' claim -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+REM v1.15: -Command "& script" collapses exit 2/7/9 into 1; -File propagates the real code.
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action claim -Instance "%OC_SID%" -State "%OC_POOL_STATE%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_claimed
 REM v2.64.1: any other failure (1-6) is tried once more before the old path. Measured 02/12 13:46: a
 REM window that started while the pool watcher reloaded never claimed and stopped on "no .conf files".
 if errorlevel 7 goto :vpn_run_pool_full
 call :log "warp pool: claim exited %errorlevel%; trying once more" vpn
 ping -n 4 127.0.0.1 >nul
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' claim -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action claim -Instance "%OC_SID%" -State "%OC_POOL_STATE%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_claimed
 if errorlevel 7 goto :vpn_run_pool_full
 call :log "warp pool: claim exited %errorlevel% again; using the normal egress" vpn
@@ -3753,10 +3768,10 @@ REM (up to WPOOL_MAX), then waits about a minute for one to free up. v2.62 fell 
 REM path here, which has no .conf files and ended in "continue direct?" on the home IP.
 call echo %T_391%
 call :log "warp pool: every slot is taken; growing the pool (max %WPOOL_MAX%)" vpn
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' grow -Max %WPOOL_MAX% -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action grow -Max %WPOOL_MAX% -State "%OC_POOL_STATE%" >nul 2>&1
 set /a OC_WPCW=0
 :vpn_run_pool_wait
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' claim -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action claim -Instance "%OC_SID%" -State "%OC_POOL_STATE%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_claimed
 if not errorlevel 7 goto :vpn_run_nopool
 set /a OC_WPCW+=1
@@ -3792,22 +3807,33 @@ set "OC_WPSRC=%ROT_SRC%"
 set "OC_WPMATCH=%ROT_MATCH%"
 if not defined OC_WPCAUSE set "OC_WPCAUSE=%WHY%"
 if not defined QUOTA_STREAK set "QUOTA_STREAK=0"
-if /i "%APP_MODE%"=="DESKTOP" set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
+if /i "%APP_MODE%"=="DESKTOP" set "OC_WPSWAP= -Swap -Instance "%OC_SID%""
 if defined OC_POOL_BOOT set "OC_WPWHY=boot"
 if defined OC_POOL_BOOT set "OC_WPCAUSE=boot"
 if defined OC_POOL_BOOT set "OC_WPSRC=boot"
 if defined OC_POOL_BOOT set "OC_WPMATCH=window start"
-if defined OC_POOL_BOOT set "OC_WPSWAP= -Swap -Instance '%OC_SID%'"
+if defined OC_POOL_BOOT set "OC_WPSWAP= -Swap -Instance "%OC_SID%""
 set "OC_POOL_BOOT="
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' rotate -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%' -Reason '%OC_WPWHY%' -Cause '%OC_WPCAUSE%' -Source '%OC_WPSRC%' -Matched '%OC_WPMATCH%' -Streak %QUOTA_STREAK%%OC_WPSWAP%" >nul 2>&1
-if not errorlevel 1 goto :vpn_run_pool_reread
+REM v1.15: -File binds each value to its own parameter; an empty value would shift the rest.
+if not defined OC_WPWHY set "OC_WPWHY=watcher"
+if not defined OC_WPCAUSE set "OC_WPCAUSE=other"
+if not defined OC_WPSRC set "OC_WPSRC=launcher"
+if not defined OC_WPMATCH set "OC_WPMATCH=unknown"
+set "OC_WPRC=0"
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action rotate -Slot %OC_POOL_SLOT% -State "%OC_POOL_STATE%" -Reason "%OC_WPWHY%" -Cause "%OC_WPCAUSE%" -Source "%OC_WPSRC%" -Matched "%OC_WPMATCH%" -Streak %QUOTA_STREAK%%OC_WPSWAP% >nul 2>&1
+set "OC_WPRC=%errorlevel%"
+if "%OC_WPRC%"=="0" goto :vpn_run_pool_reread
+REM v1.15: exit 9 = the last limit rotations found no fresh /64 (empirical gate); stop rotating
+REM and preserve the session; never fall into verify/release for this exit.
+if "%OC_WPRC%"=="9" call :log "warp pool: exhausted; stopping rotation and keeping the current exit" vpn
+if "%OC_WPRC%"=="9" goto :pool_exhausted
 REM v2.62.1: no new IP this time (exit 2) still leaves this window's slot serving; only a slot
 REM that fails verify is given back and the old path runs. v2.62.0 dropped to the old path on any
 REM rotate exit, which has no .conf files and ended in "continue direct?".
 call :log "warp pool: slot %OC_POOL_SLOT% rotate gave no new IP; verifying the current exit" vpn
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' verify -Slot %OC_POOL_SLOT% -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action verify -Slot %OC_POOL_SLOT% -State "%OC_POOL_STATE%" >nul 2>&1
 if not errorlevel 1 goto :vpn_run_pool_reread
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' release -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action release -Instance "%OC_SID%" -State "%OC_POOL_STATE%" >nul 2>&1
 REM v2.64.1: a slot that died in the rotation is given back and the window claims another one (or
 REM grows the pool). A second failure leaves by WARP like a full pool (NOSLOT). Measured 02/12: the old
 REM path here has no .conf files, so the window stopped with "no .conf files in ...\wireguard".
@@ -4123,7 +4149,7 @@ set "OC_POOL_STATE=%BASE_STATE%"
 if not defined OC_POOL_STATE set "OC_POOL_STATE=%STATE_DIR%"
 if not exist "%OC_POOL_STATE%\warp-pool.ps1" goto :vpn_stop_nopool
 REM v2.62: release only this window's claim; the pool and its wireproxy slots keep running.
-"%PSX%" -NoProfile -Command "& '%OC_POOL_STATE%\warp-pool.ps1' release -Instance '%OC_SID%' -State '%OC_POOL_STATE%'" >nul 2>&1
+"%PSX%" -NoProfile -ExecutionPolicy Bypass -File "%OC_POOL_STATE%\warp-pool.ps1" -Action release -Instance "%OC_SID%" -State "%OC_POOL_STATE%" >nul 2>&1
 if defined OC_NODE_OPTIONS_SET set "NODE_OPTIONS=%OC_NODE_OPTIONS_PREV%"
 exit /b 0
 :vpn_stop_nopool
@@ -6550,7 +6576,7 @@ call :numcfg0 LIMIT_ROT_MAX 3
 call :numcfg TOR_BOOTSTRAP_WAIT 120
 call :numcfg LOG_MAX_KB 1024
 REM v2.62: WARP egress pool. WPOOL_VERIFY_PROBE may be 0 (off).
-call :numcfg WPOOL_COUNT 4 16
+call :numcfg WPOOL_COUNT 4 32
 call :numcfg WPOOL_PORT_BASE 42000 65535
 call :numcfg WPOOL_DEDUPE_TRIES 3
 call :numcfg WPOOL_HEALTH_SEC 30 600
@@ -6559,7 +6585,7 @@ call :numcfg WPOOL_BURNED_TTL_HOURS 72
 call :numcfg0 WPOOL_VERIFY_PROBE 0
 call :numcfg0 WPOOL_ALLOW_WARP_TUNNEL 1 1
 call :numcfg0 RESUME_HIDDEN 1 1
-call :numcfg WPOOL_MAX 8 16
+call :numcfg WPOOL_MAX 8 32
 REM v2.65: 0 and 64 both count as valid; 64 is the default set above, so a saved 0 is the only way out.
 call :numcfg0 WPOOL_DEDUPE_PREFIX 64 64
 goto :eof
@@ -8086,6 +8112,11 @@ $Schema = @(
   S 'WPOOL_DEDUPE_PREFIX' 'Egress pool' 'Compare IPs by range' 'enum' '64' '64 (default) = two tunnels in the same IPv6 range (/64) count as the same exit, so a reconnect that only changes the suffix is not treated as a new IP. 0 = same as 64 (the old default; the range is what the limit follows). 128 = only the full address clashes. Measured: an exit never used died within 60 s in 0.7% of the rotations, one already used in 14%.' 'now' 0 0 @('0', '64', '128')
   S 'WPOOL_FAMILY_DEDUPE' 'Egress pool' 'One tunnel per IP family' 'bool' 1 'On: two free tunnels in the same IP family (for example 2a09:bac5:*:243c::39c) count as a repeat and one of them changes IP, so 4 tunnels are 4 different ranges. A tunnel in use is never changed for this.' 'now'
   S 'WPOOL_FAST_SWAP' 'Egress pool' 'Instant swap on limit' 'bool' 1 'On: when the free limit comes back, a Desktop window moves at once to a free tunnel that is already up in a working family, instead of waiting 10-60 s for its own tunnel to change IP. The old tunnel changes IP in the background.' 'now'
+  S 'WPOOL_QUOTA_TTL_HOURS' 'Egress pool' 'Quota burn TTL (hours or auto)' 'ostring' '6' 'Hours (1-168) a free-limit-only exit stays in burned[]. auto uses the global TTL measured in pool\quota-calendar.json.' 'now'
+  S 'WPOOL_EXHAUST_HORIZON_MIN' 'Egress pool' 'Exhaustion horizon (min)' 'int' 45 'With no fresh /64 available, if the next quota return is further than this horizon (min) the pool stops rotating (exit 9).' 'now' 1 1440
+  S 'WPOOL_ROTATE_DRY_MIN' 'Egress pool' 'Rotation dry window (min)' 'int' 30 'Empirical gate: only quota/watcher rotations inside this window (min) are counted when deciding that the pool is dry.' 'now' 1 1440
+  S 'WPOOL_ROTATE_DRY_TRIES' 'Egress pool' 'Rotation dry tries' 'int' 4 'How many of the last quota/watcher rotations in the window must all have found no fresh /64 before the pool stops rotating (exit 9).' 'now' 1 20
+  S 'WPOOL_WG_DIR' 'Egress pool' 'WireGuard pool folder' 'dir' '' 'Folder with the per-slot WireGuard .conf files (slotNN.conf, slotNN.<tag>.conf); empty = WARP only.' 'now'
   S 'PROXY_LIST_URL' 'Proxy list' 'Proxy list source' 'listsrc' 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text' 'URL or local file, any format (plain, CSV, JSON, XML, HTML).' 'now'
   S 'PROXY_LIST_MIN_BYTES' 'Proxy list' 'Minimum list size (bytes)' 'int' 20 'A downloaded list smaller than this is rejected. 0 = off.' 'now' 0 100000000
   S 'PROXY_TRY_MAX' 'Proxy list' 'Proxies tried per pick' 'int' 40 'How many untried proxies to test before giving up. Tested ones are skipped until the whole list was used.' 'now' 1 500
