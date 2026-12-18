@@ -1,5 +1,5 @@
 # OpenInfinite Code - instalador
-# Chamado pelo INSTALAR.bat. Pode rodar de novo quantas vezes quiser: nada e apagado,
+# Chamado pelo INICIAR.bat (INICIAR.bat instalar). Pode rodar de novo quantas vezes quiser: nada e apagado,
 # tudo que ja existe e mantido (com backup antes de qualquer troca).
 param(
     [switch]$Sim,          # responde "sim" para tudo (instalacao sem perguntas)
@@ -77,7 +77,7 @@ Write-Host ' \___/| .__/\___|_||_| |___|_||_|_| |_|_||_|_|\__\___|' -ForegroundC
 Write-Host '      |_|                       OpenInfinite Code - instalador' -ForegroundColor Magenta
 
 if (-not (Test-Path -LiteralPath (Join-Path $Launcher 'OpenCode Infinite.bat'))) {
-    Aviso "nao achei launcher\OpenCode Infinite.bat. Rode o INSTALAR.bat de dentro da pasta do repositorio."
+    Aviso "nao achei launcher\OpenCode Infinite.bat. Rode o INICIAR.bat instalar de dentro da pasta do repositorio."
     exit 1
 }
 # Arquivos baixados como .zip vem marcados como "da internet"; libera para o PowerShell rodar.
@@ -141,7 +141,7 @@ foreach ($f in $files) {
 Ok "copiado para $App"
 
 # Scripts do pool de egress: ficam na raiz de $State, nao em $App (e o dispatcher os chama por la).
-$poolFiles = @('warp-pool.ps1', 'multi-dispatcher.ps1', 'queue-add.ps1', 'device-reset.ps1', 'POOL.bat', 'FILA.bat')
+$poolFiles = @('warp-pool.ps1', 'multi-dispatcher.ps1', 'queue-add.ps1', 'device-reset.ps1')
 $poolCopiados = @()
 foreach ($f in $poolFiles) {
     $src = Join-Path $Launcher $f
@@ -262,7 +262,7 @@ if ($cfgNow -and $cfgNow.PSObject.Properties['settings'] -and $cfgNow.settings.P
         $poolOn = $true
         Ok 'pool de tuneis ligado (4 tuneis, varias janelas)'
     } else {
-        Info 'pool desligado: voce usa o WARP (caminho 2-1-1). Para ligar depois, rode o INSTALAR.bat de novo.'
+        Info 'pool desligado: voce usa o WARP (caminho 2-1-1). Para ligar depois, rode INICIAR.bat instalar de novo.'
     }
 }
 
@@ -306,7 +306,7 @@ Titulo '6/6  Bridge Claude Code -> OpenCode (opcional)'
 $claude = Get-Command claude -ErrorAction SilentlyContinue
 $npm    = Get-Command npm -ErrorAction SilentlyContinue
 if (-not $claude) { Info 'Claude Code nao encontrado: pulei o bridge (veja o README para instalar depois).' }
-elseif (-not $npm) { Aviso 'npm nao encontrado: instale o Node.js e rode o INSTALAR.bat de novo para o bridge.' }
+elseif (-not $npm) { Aviso 'npm nao encontrado: instale o Node.js e rode INICIAR.bat instalar de novo para o bridge.' }
 elseif (Pergunta 'Instalar o bridge MCP (Claude Code delega tarefas ao DeepSeek pelo OpenCode Infinite)?') {
     $bridgeDst = Join-Path $State 'claude-bridge'
     New-Item -ItemType Directory -Force -Path $bridgeDst | Out-Null
@@ -321,7 +321,7 @@ elseif (Pergunta 'Instalar o bridge MCP (Claude Code delega tarefas ao DeepSeek 
     $list = (& claude mcp list 2>$null) -join "`n"
     if ($list -match '(?m)^opencode-infinite:') {
         Ok 'MCP "opencode-infinite" ja esta registrado no Claude Code (mantido).'
-        Info "para apontar para esta copia: claude mcp remove opencode-infinite -s user  e rode o INSTALAR.bat de novo"
+        Info "para apontar para esta copia: claude mcp remove opencode-infinite -s user  e rode INICIAR.bat instalar de novo"
     } else {
         & claude mcp add --transport stdio --scope user opencode-infinite -- node "$bridgeJs"
         if ($LASTEXITCODE -eq 0) { Ok 'MCP "opencode-infinite" registrado (escopo user).' } else { Aviso 'claude mcp add falhou; veja o README.' }
@@ -332,14 +332,14 @@ elseif (Pergunta 'Instalar o bridge MCP (Claude Code delega tarefas ao DeepSeek 
 if ($Faltando.Count) {
     Titulo 'Instalado, mas ainda falta:'
     foreach ($f in $Faltando) { Aviso $f[0]; Info $f[1] }
-    Info 'Instale o que falta e rode o INSTALAR.bat de novo para conferir.'
+    Info 'Instale o que falta e rode INICIAR.bat instalar de novo para conferir.'
 } else {
     Titulo 'Pronto'
 }
 if ($poolOn) {
-    Info 'Para usar: dois cliques em INICIAR-POOL.bat (abre direto, sem menus).'
+    Info 'Para usar: dois cliques em INICIAR.bat (launcher) ou INICIAR.bat --pool (abre direto no pool, sem menus).'
     Info '           ou INICIAR.bat e siga 2 - 5 - 1 (Iniciar o OpenCode, WIREGUARD = pool, Nova IP).'
-    Info 'Outra conversa ao mesmo tempo: abra o INICIAR-POOL.bat de novo.'
+    Info 'Outra conversa ao mesmo tempo: abra o INICIAR.bat --pool de novo.'
 } else {
     Info 'Para usar: dois cliques em INICIAR.bat e siga 2 - 1 - 1 (Iniciar o OpenCode, WARP, Nova IP).'
 }

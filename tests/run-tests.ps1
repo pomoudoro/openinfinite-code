@@ -476,7 +476,7 @@ Check 'slot verificado ha 10 min nao esta fresco' (-not (Test-SlotVerified 1))
 $s = Get-Slot 1; $s.health = 'degraded'; $s.verifiedAt = (Get-Date).ToString('o'); Save-Slot $s
 Check 'slot degradado nunca esta fresco' (-not (Test-SlotVerified 1))
 $s = Get-Slot 1; $s.health = 'up'; Save-Slot $s
-# pool-status.json carrega quotaSlots e o teto, para o dispatcher e o INICIAR-POOL
+# pool-status.json carrega quotaSlots e o teto, para o dispatcher e o INICIAR.bat --pool
 Write-PoolStatus @(Get-AllSlots)
 $pst = Get-Content -LiteralPath (Join-Path $poolDir 'pool-status.json') -Raw | ConvertFrom-Json
 Check 'pool-status publica quotaSlots' ([int]$pst.quotaSlots -eq 2 -and [int]$pst.distinct -eq 2) ('quotaSlots=' + $pst.quotaSlots + ' distinct=' + $pst.distinct)
@@ -496,11 +496,20 @@ Check 'launcher tem o teto duro como padrao' ($launcherText -match '(?m)^set "WP
 Check 'definicoes deixam 32 tuneis' ($launcherText -match "S 'WPOOL_COUNT' 'Egress pool' 'Tunnels in the pool' 'int' 4 '[^']*' 'now' 1 32")
 Check 'definicoes deixam 32 como teto' ($launcherText -match "S 'WPOOL_MAX' 'Egress pool' 'Most tunnels' 'int' 8 '[^']*' 'now' 1 32")
 Check 'ritmo de registro nas definicoes' ($launcherText -match "S 'WPOOL_REGISTER_PER_MIN'")
-$poolBat = [IO.File]::ReadAllText((Join-Path $repo 'INICIAR-POOL.bat'))
-Check 'INICIAR-POOL aceita ate 32 janelas' ($poolBat -match '\[1-9\] \[1-2\]\[0-9\] 3\[0-2\]')
-Check 'INICIAR-POOL abre em ondas de 4' ($poolBat -match '\(%~1-2\)/4')
-Check 'INICIAR-POOL limita pelas cotas vivas' ($poolBat -match 'quotaSlots')
-Check 'INICIAR-POOL respeita WPOOL_MAX' ($poolBat -match 'WPOOL_MAX')
+$poolBat = [IO.File]::ReadAllText((Join-Path $repo 'INICIAR.bat'))
+Check 'INICIAR.bat --pool aceita ate 32 janelas' ($poolBat -match '\[1-9\] \[1-2\]\[0-9\] 3\[0-2\]')
+Check 'INICIAR.bat --pool abre em ondas de 4' ($poolBat -match '\(%~1-2\)/4')
+Check 'INICIAR.bat --pool limita pelas cotas vivas' ($poolBat -match 'quotaSlots')
+Check 'INICIAR.bat --pool respeita WPOOL_MAX' ($poolBat -match 'WPOOL_MAX')
+Check 'INICIAR.bat --pool avisa quando WPOOL_MAX corta o pedido' ($poolBat -match 'mas WPOOL_MAX=')
+Check 'INICIAR.bat unifica launcher, instalar, pool, fila e --pool' ($poolBat.Contains('=="instalar" goto :dispatch_instalar') -and $poolBat.Contains('=="pool" goto :dispatch_pool') -and $poolBat.Contains('=="fila" goto :dispatch_fila') -and $poolBat.Contains('=="--pool" goto :dispatch_pool_launch'))
+Check 'INICIAR.bat fila aceita prompt, arquivo e dispatcher' ($poolBat -match 'OCP_PROMPT=' -and $poolBat -match 'queue-add\.ps1' -and $poolBat -match '"-File" goto :fila_add_file' -and $poolBat -match '"dispatcher" goto :fila_dispatcher')
+Check 'INICIAR.bat pool cobre diagnose, painel e limpeza' (($poolBat -match '-Action diagnose') -and ($poolBat -match '-Action dashboard') -and ($poolBat -match '-Action tidy'))
+Check 'so o INICIAR.bat fica na raiz (sem bats antigos)' (((@(Get-ChildItem -LiteralPath $repo -Filter '*.bat' -File | ForEach-Object { $_.Name }) -join ',')) -eq 'INICIAR.bat')
+$instSrc = [IO.File]::ReadAllText((Join-Path $repo 'scripts\instalar.ps1'))
+Check 'instalador nao copia bats antigos' (($instSrc -notmatch "'POOL\.bat'") -and ($instSrc -notmatch "'FILA\.bat'"))
+$wfSrc = [IO.File]::ReadAllText((Join-Path $repo '.github\workflows\release.yml'))
+Check 'release faz hash so do INICIAR.bat' (($wfSrc -match 'sha256sum INICIAR\.bat') -and ($wfSrc -notmatch 'INSTALAR\.bat|INICIAR-POOL\.bat|POOL\.bat|FILA\.bat'))
 $disp = [IO.File]::ReadAllText((Join-Path $repo 'launcher\multi-dispatcher.ps1'))
 Check 'dispatcher limita workers as /64 vivas' ($disp -match 'PoolQuota' -and $disp -match 'pool_count_clamped')
 # v1.12: boot em ondas, acao interna 'start', teto que acompanha o COUNT pedido
@@ -523,7 +532,7 @@ $newKeys = @(
   '24 live tunnels already burn the /64 supply of a whole day.',
   'Cloudflare answers 429 when they arrive back to back.',
   'Above 4 the registrations start hitting the per-minute limit anyway.',
-  'keeps POOL.bat status fast with 24 slots.'
+  'keeps INICIAR.bat pool status fast with 24 slots.'
 )
 $langMissing = @()
 foreach ($lf in Get-ChildItem (Join-Path $repo 'launcher\langs') -Filter *.json) {

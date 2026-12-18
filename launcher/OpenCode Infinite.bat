@@ -1073,7 +1073,7 @@ REM v3.7: --warp, --tor and --proxy are the same as the direct commands opencode
 if /i "%~1"=="--warp" (set "PRESET_MODE=1" & set "PRESET_NAME=warp" & set "OPT_HERE=1" & set "OPT_SAMEIP=1" & set "OPT_QUIET=1" & shift & goto :ps_args)
 if /i "%~1"=="--tor" (set "PRESET_MODE=1" & set "PRESET_NAME=tor" & set "OPT_HERE=1" & set "OPT_SAMEIP=1" & set "OPT_QUIET=1" & shift & goto :ps_args)
 if /i "%~1"=="--proxy" (set "PRESET_MODE=1" & set "PRESET_NAME=proxy" & set "OPT_HERE=1" & set "OPT_SAMEIP=1" & set "OPT_QUIET=1" & shift & goto :ps_args)
-REM openinfinite-code: --pool = menu path 2-5-1 (WIREGUARD through the WARP egress pool) with no screens. INICIAR-POOL.bat uses it.
+REM openinfinite-code: --pool = menu path 2-5-1 (WIREGUARD through the WARP egress pool) with no screens. INICIAR.bat --pool uses it.
 if /i "%~1"=="--pool" (set "PRESET_MODE=1" & set "PRESET_NAME=pool" & set "OPT_HERE=1" & set "OPT_NEWIP=1" & shift & goto :ps_args)
 goto :ps_parsed
 :ps_name
@@ -3418,8 +3418,8 @@ call :log "egress pool dry: no fresh /64 in the last limit rotations; rotation s
 echo.
 echo   [!] Pool sem saida nova (/64) agora.
 echo       As ultimas rotacoes voltaram para familias queimadas ou o mesmo /64.
-echo       A sessao ficou preservada. Espere alguns minutos e rode INICIAR-POOL.bat de novo.
-echo       Detalhes: POOL.bat diagnose.
+echo       A sessao ficou preservada. Espere alguns minutos e rode INICIAR.bat --pool de novo.
+echo       Detalhes: INICIAR.bat pool diagnose.
 if not defined OPT_AUTO call :resume_tail
 if defined OPT_AUTO goto :quit
 goto :menu_loop
@@ -7539,7 +7539,7 @@ REM The check is fully silent when the network is down or the repo is
 REM unreachable: the launcher never blocks its start on GitHub.
 
 :self_update
-REM openinfinite-code: disabled, see above. Updates come from the openinfinite-code repo (git pull + INSTALAR.bat).
+REM openinfinite-code: disabled, see above. Updates come from the openinfinite-code repo (git pull + INICIAR.bat instalar).
 goto :eof
 call :trace upd_start
 set "SU_TMP=%STATE_DIR%\upd_remote.bat"
@@ -8108,7 +8108,7 @@ $Schema = @(
   S 'WPOOL_MAX_HARD' 'Egress pool' 'Absolute tunnel cap' 'int' 32 'The highest value WPOOL_MAX and WPOOL_COUNT may reach. Raise it only to experiment: 24 live tunnels already burn the /64 supply of a whole day.' 'now' 1 64
   S 'WPOOL_REGISTER_PER_MIN' 'Egress pool' 'New identities per minute' 'int' 8 'How many wgcf registrations the pool may make per minute, shared by every slot. A first boot of 24 tunnels needs 24 new identities; Cloudflare answers 429 when they arrive back to back.' 'now' 1 30
   S 'WPOOL_BOOT_PARALLEL' 'Egress pool' 'Tunnels booted at once' 'int' 4 'How many tunnels start at the same time. One at a time was enough for 4; 24 would take 10 minutes. Above 4 the registrations start hitting the per-minute limit anyway.' 'next launch' 1 8
-  S 'WPOOL_STATUS_PARALLEL' 'Egress pool' 'Tunnels checked at once' 'int' 4 'How many tunnels the pool checks in parallel when the status is read. A dead tunnel holds its check for 8 seconds, so this is what keeps POOL.bat status fast with 24 slots.' 'now' 1 8
+  S 'WPOOL_STATUS_PARALLEL' 'Egress pool' 'Tunnels checked at once' 'int' 4 'How many tunnels the pool checks in parallel when the status is read. A dead tunnel holds its check for 8 seconds, so this is what keeps INICIAR.bat pool status fast with 24 slots.' 'now' 1 8
   S 'WPOOL_DEDUPE_PREFIX' 'Egress pool' 'Compare IPs by range' 'enum' '64' '64 (default) = two tunnels in the same IPv6 range (/64) count as the same exit, so a reconnect that only changes the suffix is not treated as a new IP. 0 = same as 64 (the old default; the range is what the limit follows). 128 = only the full address clashes. Measured: an exit never used died within 60 s in 0.7% of the rotations, one already used in 14%.' 'now' 0 0 @('0', '64', '128')
   S 'WPOOL_FAMILY_DEDUPE' 'Egress pool' 'One tunnel per IP family' 'bool' 1 'On: two free tunnels in the same IP family (for example 2a09:bac5:*:243c::39c) count as a repeat and one of them changes IP, so 4 tunnels are 4 different ranges. A tunnel in use is never changed for this.' 'now'
   S 'WPOOL_FAST_SWAP' 'Egress pool' 'Instant swap on limit' 'bool' 1 'On: when the free limit comes back, a Desktop window moves at once to a free tunnel that is already up in a working family, instead of waiting 10-60 s for its own tunnel to change IP. The old tunnel changes IP in the background.' 'now'
@@ -9491,7 +9491,7 @@ function Shim-Text([string]$arg) {
   $l = @('@echo off', 'rem Added by OpenCode-Infinite setup. Uninstall in the launcher removes it.',
     ('if exist "' + $Official + '" goto go'),
     ('echo OpenCode-Infinite is not installed at: ' + ($Official -replace '([&|<>^])', '^$1')),
-    'echo Run INSTALAR.bat from the openinfinite-code folder again.', 'exit /b 1',
+    'echo Run INICIAR.bat instalar from the openinfinite-code folder again.', 'exit /b 1',
     ':go', ('call "' + $Official + '" ' + $arg + ' %*'), 'exit /b %errorlevel%')
   return (($l -join "`r`n") + "`r`n")
 }

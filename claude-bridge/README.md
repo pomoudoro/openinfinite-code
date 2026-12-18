@@ -11,7 +11,7 @@ Servidor MCP local (stdio). O **Claude Code** planeja e revisa; o **OpenCode Inf
 
 ## Instalação
 
-O `INSTALAR.bat` faz isso sozinho (passo 6/6) quando acha o `claude` e o `npm`. À mão:
+O `INICIAR.bat instalar` faz isso sozinho (passo 6/6) quando acha o `claude` e o `npm`. À mão:
 
 ```powershell
 cd "$env:LOCALAPPDATA\opencode-infinite\claude-bridge"

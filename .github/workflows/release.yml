@@ -41,7 +41,7 @@ jobs:
           # Hash do ZIP e dos arquivos principais (para conferir depois de extrair).
           {
             (cd dist && sha256sum "$zip")
-            sha256sum INSTALAR.bat INICIAR.bat INICIAR-POOL.bat POOL.bat FILA.bat \
+            sha256sum INICIAR.bat \
               "launcher/OpenCode Infinite.bat" launcher/warp-pool.ps1 launcher/desktop-resume.ps1 \
               launcher/resume-runner.ps1 launcher/resume-target.py launcher/multi-dispatcher.ps1 \
               launcher/queue-add.ps1 launcher/device-reset.ps1 scripts/instalar.ps1

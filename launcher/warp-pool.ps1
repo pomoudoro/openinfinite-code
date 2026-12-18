@@ -147,7 +147,7 @@ $VerifyProbe = [int](CfgVal 'WPOOL_VERIFY_PROBE' 0)
 # (warp-cli "Mode: WarpProxy", the setup this project uses) the slots go out by the normal route
 # and never touch it, so proxy mode is always allowed. WPOOL_ALLOW_WARP_TUNNEL=1 (default) also
 # allows tunnel mode; 0 makes 'up' refuse with exit 6 while the app is connected in tunnel mode.
-# The launcher exports its effective value; config.json is the fallback for POOL.bat / manual runs.
+# The launcher exports its effective value; config.json is the fallback for INICIAR.bat pool / manual runs.
 $allowCfg = [string]$env:WPOOL_ALLOW_WARP_TUNNEL
 if ($allowCfg -notmatch '^[01]$') { $allowCfg = [string](CfgVal 'WPOOL_ALLOW_WARP_TUNNEL' 1) }
 if (-not $AllowWarpTunnel -and $allowCfg -eq '1') { $AllowWarpTunnel = [switch]$true }
@@ -2185,7 +2185,7 @@ function Invoke-Up {
   Ensure-Dirs
   if ($Count -lt 1) { Write-Host 'up requires Count >= 1'; return 1 }
   if ($PortBase -le 0 -or (($PortBase + $Count) -gt 65535)) { Write-Host 'bad PortBase/Count'; return 1 }
-  # Two 'up' runs at once (launcher boot + POOL.bat, two windows) used to start two wireproxies per
+  # Two 'up' runs at once (launcher boot + INICIAR.bat pool up, two windows) used to start two wireproxies per
   # slot and register identities over each other. The second one now waits and then finds the
   # slots already up, which is fast.
   $upLock = Lock-Pool 'up' 600000
@@ -2812,7 +2812,7 @@ function Invoke-Verify {
     $m = Measure-Slot $s0 8
     # v1.13: one lost trace on a live tunnel is a slow path, not a dead slot. The daemon already
     # confirms before calling a slot degraded; 'verify' now does the same, so quotaSlots (and the
-    # INICIAR-POOL clamp that reads it) do not undercount an exit that still passes traffic.
+    # INICIAR.bat --pool clamp that reads it) do not undercount an exit that still passes traffic.
     if (-not $m.ok -and $m.reason -eq 'no trace' -and (Test-SlotProcess $s0) -and (Test-Port ([int]$s0.port))) {
       Start-Sleep -Seconds 3
       $m = Measure-Slot $s0 10
@@ -3103,7 +3103,7 @@ function Invoke-Daemon {
     Write-Event 'daemon-start' @{ pid = $PID; healthSec = $HealthSec; version = $ScriptVersion }
     # v1.14: build the quota calendar at startup and refresh it every +50 history lines below.
     try { Get-QuotaCalendar -Refresh | Out-Null } catch { Write-Event 'quota-calendar-error' @{ error = $_.Exception.Message } }
-    # v1.9: INICIAR.bat copies a new warp-pool.ps1 over this one; a daemon started earlier kept the old
+    # v1.9: INICIAR.bat sync copies a new warp-pool.ps1 over this one; a daemon started earlier kept the old
     # code until a reboot (27/11: the 1.3 daemon never replaced the burned slots). It now notices and
     # starts the new one after releasing its lock.
     $selfStamp = $null

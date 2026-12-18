@@ -1,6 +1,6 @@
 # Orquestrador: modos e agentes
 
-O `INSTALAR.bat` copia os agentes desta pasta para `%USERPROFILE%\.config\opencode\agents\`, assim eles ficam disponíveis em **qualquer projeto**. No OpenCode, aperte **Tab** para trocar de agente e escolha `orchestrator`.
+O `INICIAR.bat instalar` copia os agentes desta pasta para `%USERPROFILE%\.config\opencode\agents\`, assim eles ficam disponíveis em **qualquer projeto**. No OpenCode, aperte **Tab** para trocar de agente e escolha `orchestrator`.
 
 > Prefere por projeto? Copie `agents\` para `.opencode\agents\` dentro do projeto.
 

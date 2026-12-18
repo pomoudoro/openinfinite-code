@@ -10,8 +10,8 @@ OpenInfinite Code: launcher Windows (BAT + PowerShell 5.1) para OpenCode Desktop
 
 | Caminho | Conteúdo |
 |---|---|
-| `INSTALAR.bat`, `scripts\instalar.ps1` | Instalador: checa dependências, copia o launcher, grava padrões e instala os agentes do orquestrador |
-| `INICIAR.bat`, `INICIAR-POOL.bat`, `POOL.bat`, `FILA.bat` | Entradas do usuário (menus, pool, fila de pedidos) |
+| `INICIAR.bat` | Entrada única: duplo clique abre o launcher; `instalar`, `pool ...`, `fila ...`, `--pool [N] [pasta]` |
+| `scripts\instalar.ps1` | Instalador (chamado por `INICIAR.bat instalar`): checa dependências, copia o launcher, grava padrões e instala os agentes do orquestrador |
 | `launcher\` | Launcher (`OpenCode Infinite.bat`), `warp-pool.ps1`, `multi-dispatcher.ps1`, retomada, idiomas, temas |
 | `orchestrator\agents\` | Agentes globais do OpenCode copiados pelo instalador para `%USERPROFILE%\.config\opencode\agents\` |
 | `claude-bridge\` | Bridge MCP opcional Claude Code → OpenCode |
@@ -37,7 +37,7 @@ OpenInfinite Code: launcher Windows (BAT + PowerShell 5.1) para OpenCode Desktop
 
 ## Agentes do orquestrador (`orchestrator\agents\`)
 
-- Fonte de verdade é esta pasta; o `INSTALAR.bat` copia os `.md` por cima de `~/.config/opencode/agents/`. Editar só a cópia global se perde no próximo install.
+- Fonte de verdade é esta pasta; o `INICIAR.bat instalar` copia os `.md` por cima de `~/.config/opencode/agents/`. Editar só a cópia global se perde no próximo install.
 - Frontmatter na V2 do OpenCode: `description`, `mode`, `model`, `color`, `steps`, `permissions` (lista `action`/`resource`/`effect`). Não use campos legados (`prompt`, `permission`, `tools`, `temperature`, `maxSteps`, `disable`).
 - Modelos: primários (`orchestrator`, `ask`, `debug`) e subagentes (`builder`, `tester`, `reviewer`, `researcher`, `reverser`, `architect`, `optimizer`) usam `opencode/deepseek-v4.1-flash-free#max`; `muse-ember-1.1-free` não é mais usado porque o provedor só aceita `tool_choice` automático (subagentes falham com "only auto is supported for tool_choice").
 - O orquestrador só delega para os subagentes listados na matriz e nas permissões `subagent`; ao criar ou renomear um agente, atualize `orchestrator.md`, `orchestrator\README.md` e o teste de frontmatter em `tests\run-tests.ps1`.
